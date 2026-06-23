@@ -1,4 +1,4 @@
-import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendSnapshot } from "./types";
+import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendSnapshot } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -12,6 +12,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   llmStatus: () => request<LlmStatus>("/api/llm/status"),
   llmTest: () => request<LlmStatus>("/api/llm/test", { method: "POST" }),
+  llmSettings: () => request<LlmSettings>("/api/llm/settings"),
+  saveLlmSettings: (payload: LlmSettingsUpdate) =>
+    request<{ saved: boolean; settings: LlmSettings; status: LlmStatus }>("/api/llm/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
   presets: () => request<NovelPreset[]>("/api/presets"),
   preset: (id: string) => request<NovelPreset>(`/api/presets/${id}`),
   books: () => request<Book[]>("/api/books"),

@@ -106,6 +106,15 @@ class TrendMultiFetchRequest(BaseModel):
     include_seed_fallback: bool = True
 
 
+class LlmSettingsUpdate(BaseModel):
+    openai_base_url: str = ""
+    openai_api_key: str = ""
+    chat_model: str = ""
+    embedding_model: str = ""
+    allow_fake_llm: bool = True
+    clear_api_key: bool = False
+
+
 class ProjectCreate(BaseModel):
     title: str
     genre: str = ""

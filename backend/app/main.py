@@ -13,7 +13,7 @@ from .analyzer import analyze_book
 from .book_reports import export_book_report_markdown
 from .book_parser import chapter_stats, read_book_file, split_chapters
 from .character_tasks import character_task_board
-from .config import get_settings
+from .config import get_settings, llm_settings_payload, update_llm_settings
 from .database import get_session, init_db, session_scope
 from .graph import book_graph, project_graph, ranked_book_characters, ranked_book_relations
 from .graph_summary import summarize_factions
@@ -52,6 +52,7 @@ from .schemas import (
     GenerateChapterPlanRequest,
     GenerateDraftRequest,
     JobRead,
+    LlmSettingsUpdate,
     MaterialPolishRequest,
     ProjectMaterialPlanRequest,
     ProjectCreate,
@@ -114,6 +115,23 @@ def health() -> dict:
 @app.get("/api/llm/status")
 def llm_status() -> dict:
     return LLMClient().status()
+
+
+@app.get("/api/llm/settings")
+def get_llm_settings() -> dict:
+    return llm_settings_payload()
+
+
+@app.put("/api/llm/settings")
+def save_llm_settings(payload: LlmSettingsUpdate) -> dict:
+    return update_llm_settings(
+        openai_base_url=payload.openai_base_url,
+        openai_api_key=payload.openai_api_key,
+        chat_model=payload.chat_model,
+        embedding_model=payload.embedding_model,
+        allow_fake_llm=payload.allow_fake_llm,
+        clear_api_key=payload.clear_api_key,
+    )
 
 
 @app.post("/api/llm/test")

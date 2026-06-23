@@ -328,3 +328,21 @@ export type LlmStatus = {
   ok?: boolean;
   message?: string;
 };
+
+export type LlmSettings = {
+  openai_base_url: string;
+  chat_model: string;
+  embedding_model: string;
+  allow_fake_llm: boolean;
+  has_api_key: boolean;
+  api_key_preview: string;
+};
+
+export type LlmSettingsUpdate = {
+  openai_base_url: string;
+  openai_api_key?: string;
+  chat_model: string;
+  embedding_model: string;
+  allow_fake_llm: boolean;
+  clear_api_key?: boolean;
+};

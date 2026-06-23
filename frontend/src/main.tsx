@@ -28,11 +28,11 @@ import {
   Trash2
 } from "lucide-react";
 import { api } from "./api";
-import type { Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, TrendSnapshot } from "./types";
+import type { Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, TrendSnapshot } from "./types";
 import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart, QualityRadarChart } from "./charts";
 import "./styles.css";
 
-type Tab = "home" | "books" | "trends" | "trends-overview" | "studio" | "quality";
+type Tab = "home" | "books" | "trends" | "trends-overview" | "studio" | "quality" | "settings";
 type VisualTheme = "atlas" | "nocturne";
 
 const themeOptions: Array<{ id: VisualTheme; label: string }> = [
@@ -58,7 +58,7 @@ function initialTheme(): VisualTheme {
 
 function initialTab(): Tab {
   const value = new URLSearchParams(window.location.search).get("tab");
-  return value === "books" || value === "trends" || value === "trends-overview" || value === "studio" || value === "quality" ? value : "home";
+  return value === "books" || value === "trends" || value === "trends-overview" || value === "studio" || value === "quality" || value === "settings" ? value : "home";
 }
 
 function isPreviewMode() {
@@ -484,6 +484,7 @@ function App() {
           <TabButton active={tab === "trends-overview"} icon={<Network size={18} />} label="总数据" onClick={() => selectTab("trends-overview")} />
           <TabButton active={tab === "studio"} icon={<PenLine size={18} />} label="创作室" onClick={() => selectTab("studio")} />
           <TabButton active={tab === "quality"} icon={<Activity size={18} />} label="AI质检" onClick={() => selectTab("quality")} />
+          <TabButton active={tab === "settings"} icon={<ServerCog size={18} />} label="API配置" onClick={() => selectTab("settings")} />
         </nav>
         <button className="ghost full" onClick={() => run("刷新", refresh)}>
           <RefreshCw size={16} /> 刷新
@@ -632,6 +633,16 @@ function App() {
                 ? run("重新质检", () => api.quality(selectedProjectId, chapterNo), () => api.project(selectedProjectId).then(setProjectDetail))
                 : Promise.resolve(undefined)
             }
+          />
+        )}
+
+        {tab === "settings" && (
+          <ApiSettingsPanel
+            status={llm}
+            onSaved={(nextStatus) => {
+              setLlm(nextStatus);
+              refresh().catch((err) => setError(err.message));
+            }}
           />
         )}
       </main>
@@ -833,6 +844,192 @@ function LlmBadge({ status, onTest }: { status: LlmStatus; onTest: () => void })
       <small>{status.chat_model}</small>
       {status.message && <small>{status.message}</small>}
     </button>
+  );
+}
+
+const providerPresets = [
+  {
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    chatModel: "deepseek-chat",
+    embeddingModel: "text-embedding-3-small",
+    note: "适合低成本多轮深拆；embedding 可先保留默认或换成你的兼容向量模型。"
+  },
+  {
+    name: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    chatModel: "gpt-4o-mini",
+    embeddingModel: "text-embedding-3-small",
+    note: "兼容性最好，适合稳定测试和长文本总审。"
+  },
+  {
+    name: "Kimi/Moonshot",
+    baseUrl: "https://api.moonshot.cn/v1",
+    chatModel: "moonshot-v1-128k",
+    embeddingModel: "text-embedding-3-small",
+    note: "长上下文友好；确认你的账号模型名后可微调。"
+  }
+];
+
+function ApiSettingsPanel({
+  status,
+  onSaved
+}: {
+  status: LlmStatus | null;
+  onSaved: (status: LlmStatus) => void;
+}) {
+  const [settings, setSettings] = useState<LlmSettings | null>(null);
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [chatModel, setChatModel] = useState("");
+  const [embeddingModel, setEmbeddingModel] = useState("");
+  const [allowFake, setAllowFake] = useState(true);
+  const [clearKey, setClearKey] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [message, setMessage] = useState("");
+
+  const loadSettings = async () => {
+    const next = await api.llmSettings();
+    setSettings(next);
+    setBaseUrl(next.openai_base_url);
+    setChatModel(next.chat_model);
+    setEmbeddingModel(next.embedding_model);
+    setAllowFake(next.allow_fake_llm);
+    setApiKey("");
+    setClearKey(false);
+  };
+
+  useEffect(() => {
+    loadSettings().catch((error) => setMessage(error instanceof Error ? error.message : String(error)));
+  }, []);
+
+  const applyPreset = (preset: typeof providerPresets[number]) => {
+    setBaseUrl(preset.baseUrl);
+    setChatModel(preset.chatModel);
+    setEmbeddingModel(preset.embeddingModel);
+    setMessage(preset.note);
+  };
+
+  const save = async () => {
+    setSaving(true);
+    setMessage("");
+    try {
+      const result = await api.saveLlmSettings({
+        openai_base_url: baseUrl.trim(),
+        openai_api_key: apiKey.trim(),
+        chat_model: chatModel.trim(),
+        embedding_model: embeddingModel.trim(),
+        allow_fake_llm: allowFake,
+        clear_api_key: clearKey
+      });
+      setSettings(result.settings);
+      setApiKey("");
+      setClearKey(false);
+      onSaved(result.status);
+      setMessage("API 配置已保存。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const test = async () => {
+    setTesting(true);
+    setMessage("");
+    try {
+      const result = await api.llmTest();
+      onSaved(result);
+      setMessage(`${result.ok ? "连接成功" : "连接失败"}：${result.message || result.mode}`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <section className="grid two">
+      <div className="panel">
+        <div className="panelHead">
+          <h2>API配置</h2>
+          <span className={status?.mode === "api" ? "pill ok" : "pill"}>{status?.mode === "api" ? "已接入API" : "演示模式"}</span>
+        </div>
+        <div className="apiStatusGrid">
+          <div>
+            <span>当前模型</span>
+            <strong>{status?.chat_model || "--"}</strong>
+          </div>
+          <div>
+            <span>接口地址</span>
+            <strong>{status?.base_url || "--"}</strong>
+          </div>
+          <div>
+            <span>Key</span>
+            <strong>{settings?.has_api_key ? settings.api_key_preview || "已保存" : "未配置"}</strong>
+          </div>
+          <div>
+            <span>兜底演示</span>
+            <strong>{allowFake ? "开启" : "关闭"}</strong>
+          </div>
+        </div>
+
+        <div className="providerGrid">
+          {providerPresets.map((preset) => (
+            <button key={preset.name} className="providerCard" onClick={() => applyPreset(preset)} type="button">
+              <strong>{preset.name}</strong>
+              <span>{preset.chatModel}</span>
+              <small>{preset.baseUrl}</small>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="panel wide">
+        <div className="panelHead">
+          <h2>连接参数</h2>
+          <div className="actions">
+            <button className="secondary" onClick={() => loadSettings()} disabled={saving || testing}>
+              <RefreshCw size={16} /> 读取
+            </button>
+            <button className="secondary" onClick={test} disabled={saving || testing}>
+              {testing ? <Loader2 className="spin" size={16} /> : <ServerCog size={16} />} 测试
+            </button>
+            <button className="primary" onClick={save} disabled={saving || testing || !baseUrl.trim() || !chatModel.trim()}>
+              {saving ? <Loader2 className="spin" size={16} /> : <CheckCircle2 size={16} />} 保存
+            </button>
+          </div>
+        </div>
+        <div className="settingsForm">
+          <FormInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
+          <FormInput label="Chat Model" value={chatModel} onChange={setChatModel} />
+          <FormInput label="Embedding Model" value={embeddingModel} onChange={setEmbeddingModel} />
+          <label className="field">
+            <span>API Key</span>
+            <input
+              type="password"
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+              placeholder={settings?.has_api_key ? `已保存：${settings.api_key_preview}` : "粘贴你的 API Key"}
+              autoComplete="off"
+            />
+          </label>
+          <div className="toggleRows">
+            <label>
+              <input type="checkbox" checked={allowFake} onChange={(event) => setAllowFake(event.target.checked)} />
+              未配置或失败时允许演示兜底
+            </label>
+            <label>
+              <input type="checkbox" checked={clearKey} onChange={(event) => setClearKey(event.target.checked)} />
+              清空已保存 API Key
+            </label>
+          </div>
+        </div>
+        {message && <div className="notice">{message}</div>}
+        <JsonBlock title="当前状态" data={status ?? {}} />
+      </div>
+    </section>
   );
 }
 
@@ -3146,7 +3343,8 @@ function tabTitle(tab: Tab) {
     trends: "趋势雷达",
     "trends-overview": "总数据",
     studio: "创作室",
-    quality: "AI质检"
+    quality: "AI质检",
+    settings: "API配置"
   }[tab];
 }
 
@@ -3157,7 +3355,8 @@ function tabSubtitle(tab: Tab) {
     trends: "读取公开榜单元数据或导入 CSV，分析单个平台的市场信号。",
     "trends-overview": "汇总所有已抓取平台的数据，展示全局趋势和跨平台对比。",
     studio: "分阶段生成创作圣经、全书大纲、章纲、细纲和正文。",
-    quality: "检查主题贴合、人物动机、上下文连续性和节奏问题。"
+    quality: "检查主题贴合、人物动机、上下文连续性和节奏问题。",
+    settings: "配置 DeepSeek、OpenAI 或其他 OpenAI 兼容接口，保存后用于拆书和创作。"
   }[tab];
 }
 
