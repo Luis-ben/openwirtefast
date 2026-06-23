@@ -289,7 +289,7 @@ def export_book_report(book_id: int, session: Session = Depends(get_session)) ->
 @app.post("/api/books/{book_id}/analyze", response_model=JobRead)
 async def analyze_book_endpoint(
     book_id: int,
-    mode: str = Query(None, pattern="^(auto|long_context|layered)$"),
+    mode: str = Query(None, pattern="^(auto|long_context|layered|deep_layered)$"),
     depth: str = Query(None, pattern="^(fast|standard|deep)$"),
 ) -> JobRead:
     async def runner(job_id: str) -> dict:

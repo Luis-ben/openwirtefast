@@ -898,6 +898,7 @@ function BooksPanel({
               <div className="actions">
                 <select value={analysisMode} onChange={(event) => setAnalysisMode(event.target.value)} title="拆书模式">
                   <option value="auto">自动</option>
+                  <option value="deep_layered">百万字深拆</option>
                   <option value="long_context">长上下文</option>
                   <option value="layered">分层深拆</option>
                 </select>
@@ -2650,20 +2651,98 @@ function BookStyleOverview({ data }: { data: Record<string, unknown> }) {
   const logicNotes = toTextList(data.logic_notes);
   const lessons = toTextList(data.writing_lessons);
   return (
+    <>
+      <BookCoreOverview data={data} />
+      <section className="styleProfileBox">
+        <h3>拆书策略与结构</h3>
+        <div className="styleMeta">
+          <span>模式：{String(strategy.mode ?? "自动")}</span>
+          <span>深度：{String(strategy.depth ?? "标准")}</span>
+          <span>分段：{String(strategy.chunk_chars ?? "--")} 字</span>
+          <span>阶段：{String(strategy.arc_chapters ?? "--")} 章</span>
+        </div>
+        <div className="styleProfileGrid">
+          <SignalList title="剧情线" items={plotArcs} />
+          <SignalList title="逻辑" items={logicNotes} />
+          <SignalList title="方法" items={lessons} />
+        </div>
+      </section>
+    </>
+  );
+}
+
+function BookCoreOverview({ data }: { data: Record<string, unknown> }) {
+  const story = (data.story_overview ?? {}) as Record<string, unknown>;
+  const emotion = (data.protagonist_emotional_story ?? {}) as Record<string, unknown>;
+  const world = (data.worldbuilding ?? {}) as Record<string, unknown>;
+  const goldenFinger = (data.golden_finger ?? {}) as Record<string, unknown>;
+  const authorStyle = (data.author_style ?? {}) as Record<string, unknown>;
+  const reusableSkill = (data.reusable_skill ?? {}) as Record<string, unknown>;
+  const hasCore = [story, emotion, world, goldenFinger, authorStyle, reusableSkill].some((item) => Object.keys(item).length);
+  if (!hasCore) return null;
+  return (
     <section className="styleProfileBox">
-      <h3>拆书策略与结构</h3>
-      <div className="styleMeta">
-        <span>模式：{String(strategy.mode ?? "自动")}</span>
-        <span>深度：{String(strategy.depth ?? "标准")}</span>
-        <span>分段：{String(strategy.chunk_chars ?? "--")} 字</span>
-        <span>阶段：{String(strategy.arc_chapters ?? "--")} 章</span>
+      <h3>主编核心拆书卡</h3>
+      <div className="coreGrid">
+        <CoreCard title="讲了什么故事" rows={[
+          ["故事", story.what_story],
+          ["类型", story.story_type],
+          ["冲突", story.core_conflict],
+          ["承诺", story.reader_promise],
+        ]} />
+        <CoreCard title="主角情感故事" rows={[
+          ["主角", emotion.protagonist],
+          ["外在目标", emotion.outer_goal],
+          ["内在需求", emotion.inner_need],
+          ["情感弧", emotion.emotional_arc],
+          ["关键关系", toTextList(emotion.key_relationships).join("；")],
+        ]} />
+        <CoreCard title="世界观" rows={[
+          ["类型", world.world_type],
+          ["规则", toTextList(world.rules).join("；")],
+          ["势力", world.power_structure],
+          ["质感", world.daily_texture],
+          ["新鲜点", world.freshness],
+        ]} />
+        <CoreCard title="金手指" rows={[
+          ["名称", goldenFinger.name],
+          ["触发", goldenFinger.trigger],
+          ["规则", toTextList(goldenFinger.rules).join("；")],
+          ["代价", toTextList(goldenFinger.costs).join("；")],
+          ["功能", goldenFinger.story_function],
+        ]} />
+        <CoreCard title="作者文风" rows={[
+          ["声音", authorStyle.voice],
+          ["叙述", authorStyle.narration],
+          ["对话", authorStyle.dialogue],
+          ["节奏", authorStyle.pacing],
+          ["标志写法", toTextList(authorStyle.signature_moves).join("；")],
+        ]} />
+        <CoreCard title="可复用 Skill" rows={[
+          ["名称", reusableSkill.name],
+          ["使用场景", reusableSkill.use_when],
+          ["步骤", toTextList(reusableSkill.steps).join("；")],
+          ["避坑", toTextList(reusableSkill.avoid).join("；")],
+        ]} />
       </div>
-      <div className="styleProfileGrid">
-        <SignalList title="剧情线" items={plotArcs} />
-        <SignalList title="逻辑" items={logicNotes} />
-        <SignalList title="方法" items={lessons} />
-      </div>
+      {!!String(reusableSkill.prompt_template ?? "").trim() && (
+        <div className="skillPrompt">
+          <strong>Skill 提示词模板</strong>
+          <p>{String(reusableSkill.prompt_template)}</p>
+        </div>
+      )}
     </section>
+  );
+}
+
+function CoreCard({ title, rows }: { title: string; rows: Array<[string, unknown]> }) {
+  return (
+    <article className="coreCard">
+      <strong>{title}</strong>
+      {rows.filter(([, value]) => String(value ?? "").trim()).map(([label, value]) => (
+        <p key={label}><span>{label}</span>{String(value)}</p>
+      ))}
+    </article>
   );
 }
 

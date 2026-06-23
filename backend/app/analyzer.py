@@ -18,7 +18,23 @@ from .analyzer_helpers import (
 from .book_parser import chunk_text
 from .config import get_settings
 from .llm import LLMClient
-from .models import Chapter, Character, Chunk, Clue, Fact, Relation, SourceBook, StyleProfile, now_utc
+from .models import (
+    BookAnalysisReport,
+    Character,
+    CharacterLedger,
+    Chapter,
+    ChapterAnalysis,
+    Chunk,
+    Clue,
+    ClueLedger,
+    Fact,
+    Relation,
+    SourceBook,
+    StoryUnitAnalysis,
+    StyleProfile,
+    VolumeAnalysis,
+    now_utc,
+)
 from .rag import MemoryIndex
 from .utils import count_cjk_words, json_dumps, to_int, top_keywords
 
@@ -65,7 +81,7 @@ def build_analysis_plan(
     - 支持几百万字超大文本
     """
     settings = get_settings()
-    requested_mode = _normalize_choice(mode or settings.book_analysis_mode, {"auto", "long_context", "layered"}, "auto")
+    requested_mode = _normalize_choice(mode or settings.book_analysis_mode, {"auto", "long_context", "layered", "deep_layered"}, "auto")
     requested_depth = _normalize_choice(depth or settings.book_analysis_depth, {"fast", "standard", "deep"}, "standard")
     total_chars = sum(len(chapter.content or "") for chapter in chapters)
     chapter_count = len(chapters)
@@ -100,6 +116,9 @@ def build_analysis_plan(
         resolved_mode = requested_mode
         chunk_chars = settings.book_analysis_chunk_chars
         reason = "使用用户指定的拆书模式。"
+        if resolved_mode == "deep_layered":
+            chunk_chars = min(chunk_chars, 3600)
+            reason = "百万字主编级深拆：章节精读→小故事→分卷→全书总审。"
 
     # 深度调整
     if requested_depth == "fast":
@@ -112,10 +131,15 @@ def build_analysis_plan(
         chunk_overlap = 300
         arc_chapters = min(8, settings.book_analysis_arc_chapters)
         parallel_chunks = 2
+        if resolved_mode == "deep_layered":
+            arc_chapters = 6
+            parallel_chunks = 2
     else:  # standard
         chunk_overlap = 200
         arc_chapters = settings.book_analysis_arc_chapters
         parallel_chunks = max(2, settings.book_analysis_parallel_chunks)
+        if resolved_mode == "deep_layered":
+            arc_chapters = 8
 
     return AnalysisPlan(
         mode=resolved_mode,
@@ -171,6 +195,18 @@ async def analyze_book(
         # 1.3 清理旧数据
         reset_book_analysis(session, book_id)
         await memory.delete_book(book_id)
+
+        if plan.mode == "deep_layered":
+            return await analyze_book_deep_layered(
+                session=session,
+                book=book,
+                chapters=chapters,
+                code_stats=code_stats,
+                plan=plan,
+                llm=llm,
+                memory=memory,
+                progress_cb=progress_cb,
+            )
 
         if plan.mode == "long_context":
             return await analyze_book_long_context(
@@ -304,6 +340,7 @@ async def analyze_book(
         # 保存结果
         book.summary = str(report.get("summary", ""))
         style_payload = report_style
+        style_payload.update(normalize_story_skill_payload(report, chapter_cards, plan))
         style_payload.update({
             "analysis_strategy": asdict(plan),
             "code_stats": code_stats,
@@ -406,6 +443,7 @@ async def analyze_book_long_context(
     progress_cb(84, "写入人物、伏笔和风格档案...")
     persist_extractions(session, book_id=book.id, project_id=None, chapter_no=None, data=report)
     style_payload = report.get("style", {}) if isinstance(report.get("style"), dict) else {}
+    style_payload.update(normalize_story_skill_payload(report, chapter_cards, plan))
     style_payload.update(
         {
             "analysis_strategy": asdict(plan),
@@ -445,6 +483,691 @@ async def analyze_book_long_context(
         "code_stats": code_stats,
         "analysis_strategy": asdict(plan),
     }
+
+
+async def analyze_book_deep_layered(
+    session: Session,
+    book: SourceBook,
+    chapters: List[Chapter],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+    llm: LLMClient,
+    memory: MemoryIndex,
+    progress_cb,
+) -> Dict[str, Any]:
+    progress_cb(10, "百万字深拆：章节精读启动...")
+    chapter_cards: List[Dict[str, Any]] = []
+    all_chunks: List[Chunk] = []
+    total = max(1, len(chapters))
+
+    for idx, chapter in enumerate(chapters):
+        previous_context = "\n".join(_first_line(item.get("summary", "")) for item in chapter_cards[-3:])
+        data = await analyze_deep_chapter(llm, chapter, plan, previous_context)
+        quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
+        if not quality["ok"]:
+            data = await repair_analysis_once(
+                llm,
+                data,
+                quality,
+                build_deep_chapter_prompt(chapter, build_deep_chapter_source(chapter.content or "", plan), previous_context, extract_heuristic_hints(chapter.content or "", limit=24)),
+                heuristic_deep_chapter(chapter),
+            )
+            quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
+
+        chapter.summary = format_deep_chapter_summary(chapter, data)
+        chapter.word_count = count_cjk_words(chapter.content or "")
+        session.add(chapter)
+        persist_extractions(session, book_id=book.id, project_id=None, chapter_no=chapter.chapter_index, data=data)
+        session.add(
+            ChapterAnalysis(
+                book_id=book.id,
+                chapter_id=chapter.id,
+                chapter_index=chapter.chapter_index,
+                title=chapter.title,
+                story_summary=str(data.get("summary", "")),
+                protagonist_emotion=str(data.get("protagonist_emotion", "")),
+                worldbuilding=str(data.get("worldbuilding", "")),
+                golden_finger=str(data.get("golden_finger", "")),
+                author_style=str(data.get("author_style", "")),
+                skill_json=json_dumps(data.get("reusable_skill", {})),
+                quality_json=json_dumps(quality),
+                raw_json=json_dumps(data),
+            )
+        )
+        for part in chunk_text_smart(chapter.content or "", max_chars=max(2600, plan.chunk_chars), overlap=plan.chunk_overlap, prefer_sentence_boundary=True):
+            chunk_model = Chunk(
+                book_id=book.id,
+                chapter_id=chapter.id,
+                chunk_index=len(all_chunks) + 1,
+                content=part,
+                summary=_first_line(chapter.summary),
+            )
+            session.add(chunk_model)
+            all_chunks.append(chunk_model)
+
+        chapter_cards.append(
+            {
+                "chapter_index": chapter.chapter_index,
+                "title": chapter.title,
+                "word_count": chapter.word_count,
+                "summary": chapter.summary,
+                "card": data,
+                "quality": quality,
+            }
+        )
+        session.commit()
+        progress_cb(min(52, 10 + int((idx + 1) / total * 42)), f"章节精读 {idx + 1}/{total}")
+
+    progress_cb(55, "百万字深拆：小故事合成...")
+    story_units = await synthesize_story_units(llm, session, book.id, chapter_cards, plan)
+
+    progress_cb(68, "百万字深拆：分卷/大故事合成...")
+    volumes = await synthesize_volume_analyses(llm, session, book.id, story_units, plan)
+
+    progress_cb(80, "百万字深拆：全书主编总审...")
+    report = await synthesize_deep_book_report(llm, book.title, chapter_cards, story_units, volumes, code_stats, plan)
+    report_quality = analysis_quality_check(
+        report,
+        ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
+    )
+    if not report_quality["ok"]:
+        report = await repair_analysis_once(
+            llm,
+            report,
+            report_quality,
+            build_deep_book_report_prompt(book.title, story_units, volumes, code_stats, plan),
+            heuristic_deep_book_report(book.title, chapter_cards, story_units, volumes, plan),
+        )
+        report_quality = analysis_quality_check(
+            report,
+            ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
+        )
+
+    progress_cb(88, "百万字深拆：写入账本和RAG...")
+    await memory.add_chunks(session, all_chunks)
+    persist_extractions(session, book_id=book.id, project_id=None, chapter_no=None, data=report)
+    persist_editorial_ledgers(session, book.id, report)
+
+    story_units_payload = [unit.get("raw", unit) for unit in story_units]
+    volumes_payload = [volume.get("raw", volume) for volume in volumes]
+    style_payload = dict(report.get("author_style", {})) if isinstance(report.get("author_style"), dict) else {}
+    style_payload.update(normalize_story_skill_payload(report, chapter_cards, plan))
+    style_payload.update(
+        {
+            "analysis_strategy": asdict(plan),
+            "code_stats": code_stats,
+            "deep_layered": True,
+            "story_units": story_units_payload,
+            "volume_analyses": volumes_payload,
+            "arc_summaries": story_units_payload,
+            "final_arc_summaries": volumes_payload,
+            "plot_arcs": report.get("plot_arcs", []),
+            "logic_notes": report.get("logic_notes", []),
+            "writing_lessons": report.get("writing_lessons", []),
+            "quality": report_quality,
+        }
+    )
+
+    book.summary = str(report.get("summary", ""))
+    book.style_profile_json = json_dumps(style_payload)
+    book.status = "analyzed"
+    book.chapter_count = len(chapters)
+    book.word_count = sum(chapter.word_count for chapter in chapters)
+    book.updated_at = now_utc()
+    session.add(book)
+    session.add(
+        BookAnalysisReport(
+            book_id=book.id,
+            mode="deep_layered",
+            summary=book.summary,
+            story_overview_json=json_dumps(report.get("story_overview", {})),
+            protagonist_emotional_story_json=json_dumps(report.get("protagonist_emotional_story", {})),
+            worldbuilding_json=json_dumps(report.get("worldbuilding", {})),
+            golden_finger_json=json_dumps(report.get("golden_finger", {})),
+            author_style_json=json_dumps(report.get("author_style", {})),
+            reusable_skill_json=json_dumps(report.get("reusable_skill", {})),
+            quality_json=json_dumps(report_quality),
+            raw_json=json_dumps(report),
+        )
+    )
+    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []))
+    session.commit()
+
+    progress_cb(100, f"百万字主编级深拆完成！共 {book.word_count} 字")
+    return {
+        "book_id": book.id,
+        "summary": book.summary,
+        "style_profile": style_payload,
+        "code_stats": code_stats,
+        "analysis_strategy": asdict(plan),
+    }
+
+
+async def analyze_deep_chapter(
+    llm: LLMClient,
+    chapter: Chapter,
+    plan: AnalysisPlan,
+    previous_context: str,
+) -> Dict[str, Any]:
+    content = chapter.content or ""
+    if len(content) <= max(6000, int(plan.long_context_chars * 0.28)):
+        source = build_deep_chapter_source(content, plan)
+        prompt = build_deep_chapter_prompt(chapter, source, previous_context, extract_heuristic_hints(content, limit=24))
+        return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=heuristic_deep_chapter(chapter), temperature=0.25)
+
+    parts = chunk_text_smart(content, max_chars=plan.chunk_chars, overlap=plan.chunk_overlap, prefer_sentence_boundary=True)
+    part_cards = []
+    for index, part in enumerate(parts, start=1):
+        prompt = build_chapter_part_prompt(chapter, index, len(parts), part, previous_context)
+        card = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=heuristic_deep_chapter_part(chapter, index, part), temperature=0.2)
+        part_cards.append(card)
+    prompt = build_deep_chapter_reduce_prompt(chapter, part_cards, previous_context)
+    return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=heuristic_deep_chapter(chapter), temperature=0.25)
+
+
+async def synthesize_story_units(
+    llm: LLMClient,
+    session: Session,
+    book_id: int,
+    chapter_cards: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> List[Dict[str, Any]]:
+    group_size = max(3, min(10, plan.arc_chapters))
+    units: List[Dict[str, Any]] = []
+    for unit_index, group in enumerate([chapter_cards[i : i + group_size] for i in range(0, len(chapter_cards), group_size)], start=1):
+        start = to_int(group[0].get("chapter_index"), 1)
+        end = to_int(group[-1].get("chapter_index"), start)
+        prompt = build_story_unit_prompt(group, unit_index, start, end)
+        fallback = heuristic_story_unit(group, unit_index, start, end)
+        data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
+        quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
+        if not quality["ok"]:
+            data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+            quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
+        data["chapter_start"] = to_int(data.get("chapter_start"), start)
+        data["chapter_end"] = to_int(data.get("chapter_end"), end)
+        session.add(
+            StoryUnitAnalysis(
+                book_id=book_id,
+                unit_index=unit_index,
+                chapter_start=start,
+                chapter_end=end,
+                title=str(data.get("title", f"小故事{unit_index}")),
+                summary=str(data.get("summary", "")),
+                emotional_story=str(data.get("protagonist_emotion", "")),
+                worldbuilding=str(data.get("worldbuilding", "")),
+                golden_finger=str(data.get("golden_finger", "")),
+                skill_json=json_dumps(data.get("reusable_skill", {})),
+                quality_json=json_dumps(quality),
+                raw_json=json_dumps(data),
+            )
+        )
+        units.append({"unit_index": unit_index, "chapter_start": start, "chapter_end": end, "summary": data.get("summary", ""), "raw": data, "quality": quality})
+    session.commit()
+    return units
+
+
+async def synthesize_volume_analyses(
+    llm: LLMClient,
+    session: Session,
+    book_id: int,
+    story_units: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> List[Dict[str, Any]]:
+    units_per_volume = 4 if plan.depth == "deep" else 5
+    volumes: List[Dict[str, Any]] = []
+    for volume_index, group in enumerate([story_units[i : i + units_per_volume] for i in range(0, len(story_units), units_per_volume)], start=1):
+        start = to_int(group[0].get("chapter_start"), 1)
+        end = to_int(group[-1].get("chapter_end"), start)
+        prompt = build_volume_prompt(group, volume_index, start, end)
+        fallback = heuristic_volume(group, volume_index, start, end)
+        data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
+        quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
+        if not quality["ok"]:
+            data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+            quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
+        session.add(
+            VolumeAnalysis(
+                book_id=book_id,
+                volume_index=volume_index,
+                chapter_start=start,
+                chapter_end=end,
+                title=str(data.get("title", f"分卷{volume_index}")),
+                summary=str(data.get("summary", "")),
+                protagonist_arc=str(data.get("protagonist_arc", "")),
+                world_arc=str(data.get("world_arc", "")),
+                golden_finger_arc=str(data.get("golden_finger_arc", "")),
+                skill_json=json_dumps(data.get("reusable_skill", {})),
+                quality_json=json_dumps(quality),
+                raw_json=json_dumps(data),
+            )
+        )
+        volumes.append({"volume_index": volume_index, "chapter_start": start, "chapter_end": end, "summary": data.get("summary", ""), "raw": data, "quality": quality})
+    session.commit()
+    return volumes
+
+
+async def synthesize_deep_book_report(
+    llm: LLMClient,
+    title: str,
+    chapter_cards: List[Dict[str, Any]],
+    story_units: List[Dict[str, Any]],
+    volumes: List[Dict[str, Any]],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    prompt = build_deep_book_report_prompt(title, story_units, volumes, code_stats, plan)
+    fallback = heuristic_deep_book_report(title, chapter_cards, story_units, volumes, plan)
+    return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.25)
+
+
+def build_deep_chapter_source(content: str, plan: AnalysisPlan) -> str:
+    max_chars = max(6000, min(int(plan.long_context_chars * 0.28), 18000))
+    return _chapter_excerpt(content, max_chars)
+
+
+def build_deep_chapter_prompt(
+    chapter: Chapter,
+    source: str,
+    previous_context: str,
+    hints: Dict[str, Any],
+) -> str:
+    return f"""请精读这一章，输出 JSON。不要做粗糙标签抽取，要回答这章在“百万字长篇”里承担什么功能。
+
+必须分析：
+1. 这章讲了什么故事。
+2. 主角情感故事发生了什么变化。
+3. 世界观透露了什么规则/势力/日常质感。
+4. 金手指/核心能力/特殊资源如何出现、限制或推动剧情。
+5. 作者文风有什么可学写法。
+6. 提炼成本章可复用 skill。
+
+上一段上下文摘要：
+{previous_context or "无"}
+
+代码候选信息，仅供校验：
+- 人物候选：{", ".join(hints.get("character_hints", [])[:12])}
+- 关键词：{", ".join(hints.get("keyword_hints", [])[:16])}
+
+输出格式：
+{{
+  "summary": "本章故事摘要，写清目标-阻碍-转折-结果，120-240字",
+  "story": {{"goal":"本章目标","conflict":"阻碍","turn":"转折","outcome":"结果","chapter_function":"本章在长篇里的功能"}},
+  "protagonist_emotion": "主角情绪/关系/内在需求如何变化",
+  "worldbuilding": "本章透露的世界观、势力、规则、生活质感",
+  "golden_finger": "金手指/核心能力/特殊资源的规则、限制、代价、爽点功能；没有则写不明显",
+  "author_style": "本章文风判断：叙述、对话、节奏、描写、章尾钩子",
+  "key_events": ["具体事件"],
+  "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"章末状态","notes":"证据"}}],
+  "relations": [{{"source":"人物A","target":"人物B","type":"关系变化","evidence":"短证据"}}],
+  "facts": [{{"type":"世界观/人物/因果/金手指/时间线","content":"事实","evidence":"短证据"}}],
+  "clues": [{{"content":"伏笔","payoff_hint":"回收方向","evidence":"短证据"}}],
+  "reusable_skill": {{
+    "name": "本章可复用写法",
+    "use_when": "适用场景",
+    "steps": ["步骤1","步骤2","步骤3"],
+    "prompt_template": "可直接复用的创作提示词",
+    "avoid": ["常见错误"]
+  }},
+  "roughness": ["本章粗糙点/空泛处/可改进处"],
+  "evidence": ["支撑关键判断的短证据"]
+}}
+
+章节：第{chapter.chapter_index}章《{chapter.title}》
+
+【原文】
+{source}"""
+
+
+def build_chapter_part_prompt(chapter: Chapter, part_index: int, part_count: int, source: str, previous_context: str) -> str:
+    return f"""这一章过长，先精读第 {part_index}/{part_count} 段，输出 JSON。只分析本段，不要冒充整章结论。
+字段：summary、key_events、protagonist_emotion、worldbuilding、golden_finger、author_style、characters、facts、clues、evidence、roughness。
+上一章/前文摘要：{previous_context or "无"}
+章节：第{chapter.chapter_index}章《{chapter.title}》
+原文片段：
+{source}"""
+
+
+def build_deep_chapter_reduce_prompt(chapter: Chapter, part_cards: List[Dict[str, Any]], previous_context: str) -> str:
+    return f"""请把同一章的多个片段分析合成完整章节精读卡，输出 JSON，字段必须与章节精读一致。
+重点：讲了什么故事、主角情感故事、世界观、金手指、作者文风、可复用skill。
+上一段上下文：{previous_context or "无"}
+章节：第{chapter.chapter_index}章《{chapter.title}》
+片段卡：
+{_compact_json(part_cards, max_chars=26000)}"""
+
+
+def build_story_unit_prompt(group: List[Dict[str, Any]], unit_index: int, start: int, end: int) -> str:
+    return f"""请把第 {start}-{end} 章合成一个“小故事单元”拆书卡，输出 JSON。
+必须回答：这几章讲了什么小故事、主角情感故事如何推进、世界观如何展开、金手指如何升级/受限、作者用了什么结构skill。
+输出字段：
+{{
+  "title": "小故事标题",
+  "chapter_start": {start},
+  "chapter_end": {end},
+  "summary": "小故事摘要，目标-阻碍-转折-兑现，180-320字",
+  "story_goal": "小故事目标",
+  "protagonist_emotion": "主角情感线推进",
+  "worldbuilding": "世界观推进",
+  "golden_finger": "金手指推进",
+  "payoffs": ["兑现"],
+  "open_clues": ["未回收伏笔"],
+  "roughness": ["粗糙点"],
+  "reusable_skill": {{"name":"小故事skill","use_when":"适用场景","steps":["步骤"],"prompt_template":"模板","avoid":["避坑"]}},
+  "evidence": ["短证据"]
+}}
+章节卡：
+{_compact_json(group, max_chars=26000)}"""
+
+
+def build_volume_prompt(group: List[Dict[str, Any]], volume_index: int, start: int, end: int) -> str:
+    return f"""请把第 {start}-{end} 章的小故事单元合成“分卷/大故事”分析，输出 JSON。
+重点：大故事讲了什么、主角情感弧、世界观层级、金手指成长路径、作者文风和结构skill。
+输出字段：
+{{
+  "title": "分卷标题",
+  "summary": "分卷总结，260-520字",
+  "protagonist_arc": "主角情感/关系/内在需求变化",
+  "world_arc": "世界观从局部到更大秩序的展开",
+  "golden_finger_arc": "金手指规则、限制、升级、代价",
+  "style_arc": "作者在本卷的节奏、对话、描写、钩子",
+  "payoffs": ["阶段兑现"],
+  "open_clues": ["后续悬念"],
+  "roughness": ["粗糙点"],
+  "reusable_skill": {{"name":"分卷skill","use_when":"适用场景","steps":["步骤"],"prompt_template":"模板","avoid":["避坑"]}}
+}}
+小故事卡：
+{_compact_json(group, max_chars=28000)}"""
+
+
+def build_deep_book_report_prompt(
+    title: str,
+    story_units: List[Dict[str, Any]],
+    volumes: List[Dict[str, Any]],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> str:
+    return f"""请作为资深长篇小说主编，基于多轮分层拆书结果做全书总审，输出 JSON。
+这不是标签抽取。必须严格回答用户关心的核心：
+1. 这本书讲了什么故事。
+2. 主角情感故事是什么。
+3. 应该/实际是什么样子的世界观。
+4. 采取了什么金手指，规则、限制、代价和爽点功能是什么。
+5. 作者文风是什么。
+6. 最后提炼成可复用 skill。
+
+输出字段：
+{{
+  "summary": "全书主编总结，400-800字",
+  "story_overview": {{"what_story":"故事主线","story_type":"类型","core_conflict":"核心冲突","reader_promise":"读者承诺"}},
+  "protagonist_emotional_story": {{"protagonist":"主角","outer_goal":"外在目标","inner_need":"内在需求","emotional_arc":"情感弧","key_relationships":["关系"],"turning_points":["转折"]}},
+  "worldbuilding": {{"world_type":"世界类型","rules":["规则"],"power_structure":"势力结构","daily_texture":"日常质感","freshness":"新鲜点","risks":["风险"]}},
+  "golden_finger": {{"name":"金手指","trigger":"触发","rules":["规则"],"costs":["代价"],"growth_path":"成长路径","story_function":"故事功能"}},
+  "author_style": {{"voice":"文风一句话","narration":"叙述","dialogue":"对话","pacing":"节奏","description":"描写","signature_moves":["标志写法"]}},
+  "reusable_skill": {{"name":"skill名称","use_when":"使用场景","steps":["步骤"],"prompt_template":"提示词模板","avoid":["避坑"]}},
+  "characters": [{{"name":"人物","role":"定位","desire":"欲望","emotional_arc":"情感弧","relationships":["关系"],"evidence":["证据"]}}],
+  "clue_ledger": [{{"clue":"伏笔","introduced_chapter":1,"payoff_chapter":null,"status":"open/resolved","setup":"设置","payoff":"回收","evidence":["证据"]}}],
+  "plot_arcs": ["主要剧情线"],
+  "logic_notes": ["因果/设定/时间线"],
+  "writing_lessons": ["可迁移写法"],
+  "roughness": ["全书粗糙点和修正建议"]
+}}
+
+统计：{json_dumps(code_stats)}
+策略：{asdict(plan)}
+小故事单元：
+{_compact_json(story_units, max_chars=36000)}
+分卷分析：
+{_compact_json(volumes, max_chars=36000)}
+书名：{title}"""
+
+
+def analysis_quality_check(data: Dict[str, Any], required_keys: List[str]) -> Dict[str, Any]:
+    issues: List[str] = []
+    if not isinstance(data, dict):
+        return {"ok": False, "score": 0, "issues": ["输出不是JSON对象"]}
+    for key in required_keys:
+        value = data.get(key)
+        if value in (None, "", [], {}):
+            issues.append(f"缺少 {key}")
+    text = json_dumps(data)
+    vague = ["相关", "一定程度", "比较", "可能", "有所体现", "待模型判断"]
+    vague_hits = sum(text.count(item) for item in vague)
+    if len(text) < 260:
+        issues.append("分析过短")
+    if vague_hits >= 8:
+        issues.append("空泛词过多")
+    evidence = data.get("evidence") or data.get("facts") or data.get("clue_ledger")
+    if not evidence:
+        issues.append("缺少证据或事实支撑")
+    score = max(0, 100 - len(issues) * 18 - vague_hits * 2)
+    return {"ok": score >= 70 and len(issues) <= 1, "score": score, "issues": issues}
+
+
+async def repair_analysis_once(
+    llm: LLMClient,
+    data: Dict[str, Any],
+    quality: Dict[str, Any],
+    original_prompt: str,
+    fallback: Dict[str, Any],
+) -> Dict[str, Any]:
+    prompt = f"""上一次拆书输出质量不合格，请修复为更具体、证据更明确的 JSON。
+问题：{json_dumps(quality)}
+上次输出：{_compact_json(data, max_chars=12000)}
+原任务：{_trim(original_prompt, 12000)}
+要求：补齐缺失字段，减少空泛词，必须写清故事、主角情感、世界观、金手指、文风、skill。"""
+    return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
+
+
+def persist_editorial_ledgers(session: Session, book_id: int, report: Dict[str, Any]) -> None:
+    for item in report.get("characters", []) or []:
+        if not isinstance(item, dict):
+            continue
+        name = clean_character_name(str(item.get("name", "")))
+        if not name:
+            continue
+        session.add(
+            CharacterLedger(
+                book_id=book_id,
+                name=name,
+                role=str(item.get("role", "")),
+                desire=str(item.get("desire") or item.get("motivation") or ""),
+                emotional_arc=str(item.get("emotional_arc", "")),
+                relationships_json=json_dumps(item.get("relationships", [])),
+                evidence_json=json_dumps(item.get("evidence", [])),
+                raw_json=json_dumps(item),
+            )
+        )
+    for item in report.get("clue_ledger", []) or report.get("clues", []) or []:
+        if not isinstance(item, dict):
+            continue
+        clue = str(item.get("clue") or item.get("content") or "").strip()
+        if not clue:
+            continue
+        session.add(
+            ClueLedger(
+                book_id=book_id,
+                clue=clue[:260],
+                introduced_chapter=to_int(item.get("introduced_chapter"), 0) or None,
+                payoff_chapter=to_int(item.get("payoff_chapter") or item.get("resolved_chapter"), 0) or None,
+                status=str(item.get("status", "open")),
+                setup=str(item.get("setup", "")),
+                payoff=str(item.get("payoff") or item.get("payoff_hint") or ""),
+                evidence_json=json_dumps(item.get("evidence", [])),
+                raw_json=json_dumps(item),
+            )
+        )
+    session.commit()
+
+
+def format_deep_chapter_summary(chapter: Chapter, data: Dict[str, Any]) -> str:
+    lines = [
+        f"第{chapter.chapter_index}章《{chapter.title}》",
+        f"故事：{data.get('summary', '')}",
+        f"主角情感：{data.get('protagonist_emotion', '')}",
+        f"世界观：{data.get('worldbuilding', '')}",
+        f"金手指：{data.get('golden_finger', '')}",
+        f"文风：{data.get('author_style', '')}",
+    ]
+    skill = data.get("reusable_skill", {})
+    if isinstance(skill, dict) and skill.get("name"):
+        lines.append(f"Skill：{skill.get('name')} - {'；'.join(_as_text_list(skill.get('steps', []), limit=4))}")
+    roughness = _as_text_list(data.get("roughness", []), limit=4)
+    if roughness:
+        lines.append("粗糙点：" + "；".join(roughness))
+    return "\n".join([line for line in lines if line and not line.endswith("：")])[:5000]
+
+
+def heuristic_deep_chapter(chapter: Chapter) -> Dict[str, Any]:
+    text = " ".join((chapter.content or "").split())
+    keywords = meaningful_keywords([text], limit=6)
+    return {
+        "summary": _trim(text, 220) or "待分析章节。",
+        "story": {
+            "goal": "待模型精读确认",
+            "conflict": "待模型精读确认",
+            "turn": "待模型精读确认",
+            "outcome": "待模型精读确认",
+            "chapter_function": "章节推进",
+        },
+        "protagonist_emotion": "待模型精读确认主角情感变化。",
+        "worldbuilding": "待模型精读确认世界观规则。",
+        "golden_finger": "待模型精读确认金手指或核心能力。",
+        "author_style": "待模型精读确认作者文风。",
+        "key_events": keywords,
+        "characters": extract_character_mentions(text, limit=6),
+        "facts": [{"type": "关键词", "content": item, "evidence": item} for item in keywords],
+        "clues": [],
+        "reusable_skill": {
+            "name": "章节目标推进法",
+            "use_when": "需要把章节写清楚时使用",
+            "steps": ["明确目标", "制造阻碍", "给出转折", "留下下一步"],
+            "prompt_template": "请按目标-阻碍-转折-结果写一章，并补充情感线、世界观、金手指和文风。",
+            "avoid": ["只写事件不写情绪", "只给设定不让设定推动剧情"],
+        },
+        "roughness": ["兜底分析，需真实模型精读"],
+        "evidence": keywords,
+    }
+
+
+def heuristic_deep_chapter_part(chapter: Chapter, part_index: int, content: str) -> Dict[str, Any]:
+    data = heuristic_deep_chapter(chapter)
+    data["summary"] = f"第{part_index}段：" + _trim(" ".join(content.split()), 180)
+    return data
+
+
+def heuristic_story_unit(group: List[Dict[str, Any]], unit_index: int, start: int, end: int) -> Dict[str, Any]:
+    summary = "；".join(_first_line(str(item.get("summary", ""))) for item in group[:8])
+    return {
+        "title": f"第{unit_index}个小故事",
+        "chapter_start": start,
+        "chapter_end": end,
+        "summary": _trim(summary, 360),
+        "story_goal": "待模型确认小故事目标",
+        "protagonist_emotion": "待模型确认情感推进",
+        "worldbuilding": "待模型确认世界观推进",
+        "golden_finger": "待模型确认金手指推进",
+        "payoffs": [],
+        "open_clues": [],
+        "roughness": ["兜底小故事分析"],
+        "reusable_skill": {
+            "name": "小故事闭环法",
+            "use_when": "3-8章需要形成阶段闭环时",
+            "steps": ["设置小目标", "连续加压", "局部兑现", "保留大钩子"],
+            "prompt_template": "请把这组章节设计成小故事闭环。",
+            "avoid": ["只有事件堆叠，没有阶段兑现"],
+        },
+        "evidence": [],
+    }
+
+
+def heuristic_volume(group: List[Dict[str, Any]], volume_index: int, start: int, end: int) -> Dict[str, Any]:
+    summary = "；".join(_first_line(str(item.get("summary", ""))) for item in group)
+    return {
+        "title": f"第{volume_index}卷",
+        "summary": _trim(summary, 520),
+        "protagonist_arc": "待模型确认分卷主角弧",
+        "world_arc": "待模型确认分卷世界观",
+        "golden_finger_arc": "待模型确认金手指成长",
+        "style_arc": "待模型确认文风",
+        "payoffs": [],
+        "open_clues": [],
+        "roughness": ["兜底分卷分析"],
+        "reusable_skill": {
+            "name": "分卷升级法",
+            "use_when": "20-40章需要形成大故事推进时",
+            "steps": ["扩大目标", "揭示更大规则", "升级能力限制", "完成阶段兑现"],
+            "prompt_template": "请把多个小故事合成一卷大故事。",
+            "avoid": ["卷内目标漂移"],
+        },
+    }
+
+
+def heuristic_deep_book_report(
+    title: str,
+    chapter_cards: List[Dict[str, Any]],
+    story_units: List[Dict[str, Any]],
+    volumes: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    summary = "；".join(_first_line(str(volume.get("summary", ""))) for volume in volumes) or "；".join(
+        _first_line(str(item.get("summary", ""))) for item in story_units
+    )
+    report = {
+        "summary": _trim(summary, 800) or f"{title} 的百万字深拆兜底报告。",
+        "story_overview": {
+            "what_story": _trim(summary, 360) or "待模型确认故事主线",
+            "story_type": "待模型确认",
+            "core_conflict": "待模型确认",
+            "reader_promise": "待模型确认",
+        },
+        "protagonist_emotional_story": {
+            "protagonist": "待模型确认",
+            "outer_goal": "待模型确认",
+            "inner_need": "待模型确认",
+            "emotional_arc": "待模型确认",
+            "key_relationships": [],
+            "turning_points": [],
+        },
+        "worldbuilding": {
+            "world_type": "待模型确认",
+            "rules": [],
+            "power_structure": "待模型确认",
+            "daily_texture": "待模型确认",
+            "freshness": "待模型确认",
+            "risks": [],
+        },
+        "golden_finger": {
+            "name": "待模型确认",
+            "trigger": "待模型确认",
+            "rules": [],
+            "costs": [],
+            "growth_path": "待模型确认",
+            "story_function": "待模型确认",
+        },
+        "author_style": {
+            "voice": "待模型确认",
+            "narration": "待模型确认",
+            "dialogue": "待模型确认",
+            "pacing": "待模型确认",
+            "description": "待模型确认",
+            "signature_moves": [],
+        },
+        "reusable_skill": {
+            "name": "百万字分层拆书转创作法",
+            "use_when": "从长篇参考书提炼原创写作方法",
+            "steps": ["章节精读", "小故事闭环", "分卷升级", "全书总审", "转成skill"],
+            "prompt_template": "请按故事、情感线、世界观、金手指、文风、skill拆解长篇小说。",
+            "avoid": ["用RAG替代分析", "只做标签抽取", "不检查证据"],
+        },
+        "characters": [],
+        "clue_ledger": [],
+        "plot_arcs": [str(item.get("summary", "")) for item in story_units[:8]],
+        "logic_notes": ["兜底报告需要真实模型补充因果链"],
+        "writing_lessons": ["多轮分层比单次长文本更适合百万字小说"],
+        "roughness": ["兜底报告，真实质量取决于模型配置"],
+    }
+    return report
 
 
 async def analyze_chapter_chunks_v2(
@@ -780,6 +1503,51 @@ def build_book_report_prompt_v2(
 输出格式：
 {{
   "summary": "全书总结，覆盖开端、中段、后段和结局/最新进展",
+  "story_overview": {{
+    "what_story": "这本书到底讲了什么故事，用主线欲望+关键阻碍+最终/阶段兑现说明",
+    "story_type": "故事类型/题材定位",
+    "core_conflict": "最核心的冲突",
+    "reader_promise": "它承诺给读者的爽点、情绪或主题"
+  }},
+  "protagonist_emotional_story": {{
+    "protagonist": "主角名",
+    "outer_goal": "外在目标",
+    "inner_need": "内在缺口/情感需求",
+    "emotional_arc": "主角从什么情绪/状态走向什么状态",
+    "key_relationships": ["影响主角情感线的人物关系"],
+    "turning_points": ["情感线关键转折"]
+  }},
+  "worldbuilding": {{
+    "world_type": "世界观类型",
+    "rules": ["世界运行规则"],
+    "power_structure": "势力/阶层/秩序",
+    "daily_texture": "日常质感和生活细节",
+    "freshness": "世界观新鲜点",
+    "risks": ["世界观粗糙或不自洽处"]
+  }},
+  "golden_finger": {{
+    "name": "金手指/核心能力/外挂/系统/特殊资源",
+    "trigger": "如何获得或触发",
+    "rules": ["使用规则"],
+    "costs": ["代价/限制"],
+    "growth_path": "升级路径",
+    "story_function": "它如何推动剧情和爽点"
+  }},
+  "author_style": {{
+    "voice": "作者文风一句话判断",
+    "narration": "叙述方式",
+    "dialogue": "对话习惯",
+    "pacing": "节奏习惯",
+    "description": "描写习惯",
+    "signature_moves": ["作者最常用的写法"]
+  }},
+  "reusable_skill": {{
+    "name": "可复用写作skill名称",
+    "use_when": "什么时候使用",
+    "steps": ["步骤1", "步骤2", "步骤3"],
+    "prompt_template": "下次创作可直接使用的提示词/方法模板",
+    "avoid": ["使用时要避开的错误"]
+  }},
   "style": {{
     "tone": "整体语气",
     "pacing": "节奏",
@@ -851,6 +1619,44 @@ def build_long_context_book_prompt(
 输出格式：
 {{
   "summary": "全书精读总结，覆盖开端、中段、后段和结局/最新进展，300-600字",
+  "story_overview": {{
+    "what_story": "这本书到底讲了什么故事，用主线欲望+关键阻碍+最终/阶段兑现说明",
+    "story_type": "故事类型/题材定位",
+    "core_conflict": "最核心的冲突",
+    "reader_promise": "它承诺给读者的爽点、情绪或主题"
+  }},
+  "protagonist_emotional_story": {{
+    "protagonist": "主角名",
+    "outer_goal": "外在目标",
+    "inner_need": "内在缺口/情感需求",
+    "emotional_arc": "主角从什么情绪/状态走向什么状态",
+    "key_relationships": ["影响主角情感线的人物关系"],
+    "turning_points": ["情感线关键转折"]
+  }},
+  "worldbuilding": {{
+    "world_type": "世界观类型",
+    "rules": ["世界运行规则"],
+    "power_structure": "势力/阶层/秩序",
+    "daily_texture": "日常质感和生活细节",
+    "freshness": "世界观新鲜点",
+    "risks": ["世界观粗糙或不自洽处"]
+  }},
+  "golden_finger": {{
+    "name": "金手指/核心能力/外挂/系统/特殊资源",
+    "trigger": "如何获得或触发",
+    "rules": ["使用规则"],
+    "costs": ["代价/限制"],
+    "growth_path": "升级路径",
+    "story_function": "它如何推动剧情和爽点"
+  }},
+  "author_style": {{
+    "voice": "作者文风一句话判断",
+    "narration": "叙述方式",
+    "dialogue": "对话习惯",
+    "pacing": "节奏习惯",
+    "description": "描写习惯",
+    "signature_moves": ["作者最常用的写法"]
+  }},
   "reader_experience": {{
     "core_hook": "读者为什么会继续看",
     "emotional_curve": "情绪曲线如何变化",
@@ -897,6 +1703,13 @@ def build_long_context_book_prompt(
     "hooks": ["常用钩子"],
     "conflicts": ["冲突类型"],
     "reader_rewards": ["读者奖励"]
+  }},
+  "reusable_skill": {{
+    "name": "可复用写作skill名称",
+    "use_when": "什么时候使用",
+    "steps": ["步骤1", "步骤2", "步骤3"],
+    "prompt_template": "下次创作可直接使用的提示词/方法模板",
+    "avoid": ["使用时要避开的错误"]
   }},
   "logic_notes": ["因果、时间线、设定约束、伏笔回收方式"],
   "writing_lessons": ["能直接迁移到原创项目的写法"],
@@ -966,6 +1779,128 @@ def heuristic_long_context_report(
         }
     )
     return report
+
+
+def normalize_story_skill_payload(
+    report: Dict[str, Any],
+    chapter_cards: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    """Normalize the editorial core card the user cares about most."""
+    summaries = [str(item.get("summary", "")) for item in chapter_cards if item.get("summary")]
+    first_summary = _first_line("\n".join(summaries[:3])) or "待模型补充。"
+    final_summary = _first_line("\n".join(summaries[-3:])) or first_summary
+    keywords = meaningful_keywords(summaries, limit=8)
+    warnings: List[str] = []
+
+    def record(key: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
+        value = report.get(key)
+        if isinstance(value, dict) and any(str(item).strip() for item in value.values()):
+            return value
+        warnings.append(f"{key} 缺失或为空，已使用兜底结构。")
+        return fallback
+
+    story_overview = record(
+        "story_overview",
+        {
+            "what_story": str(report.get("summary") or f"故事从 {first_summary} 推进到 {final_summary}。"),
+            "story_type": "待模型判断",
+            "core_conflict": "待模型判断",
+            "reader_promise": "待模型判断",
+        },
+    )
+    protagonist_emotional_story = record(
+        "protagonist_emotional_story",
+        {
+            "protagonist": "待模型判断",
+            "outer_goal": "待模型判断",
+            "inner_need": "待模型判断",
+            "emotional_arc": "待模型判断主角从何种状态走向何种状态。",
+            "key_relationships": [],
+            "turning_points": [],
+        },
+    )
+    worldbuilding = record(
+        "worldbuilding",
+        {
+            "world_type": "待模型判断",
+            "rules": [],
+            "power_structure": "待模型判断",
+            "daily_texture": "待模型判断",
+            "freshness": "待模型判断",
+            "risks": [],
+        },
+    )
+    golden_finger = record(
+        "golden_finger",
+        {
+            "name": "待模型判断",
+            "trigger": "待模型判断",
+            "rules": [],
+            "costs": [],
+            "growth_path": "待模型判断",
+            "story_function": "待模型判断",
+        },
+    )
+    author_style = record(
+        "author_style",
+        {
+            "voice": _style_voice(report),
+            "narration": "待模型判断",
+            "dialogue": str((report.get("style") or {}).get("dialogue_ratio", "")) if isinstance(report.get("style"), dict) else "",
+            "pacing": str((report.get("style") or {}).get("pacing", "")) if isinstance(report.get("style"), dict) else "",
+            "description": str((report.get("style") or {}).get("description_ratio", "")) if isinstance(report.get("style"), dict) else "",
+            "signature_moves": _as_text_list((report.get("style") or {}).get("hooks", []), limit=6)
+            if isinstance(report.get("style"), dict)
+            else [],
+        },
+    )
+    reusable_skill = record(
+        "reusable_skill",
+        {
+            "name": "长篇小说阶段推进拆书法",
+            "use_when": "需要把参考小说拆成原创写作方法时使用。",
+            "steps": [
+                "先确认故事讲了什么、主角要什么、读者等什么。",
+                "再拆世界规则、金手指限制、阶段压力和伏笔兑现。",
+                "最后把作者文风转成可复用步骤，避免照搬原文表达。",
+            ],
+            "prompt_template": "请按故事主线、主角情感线、世界观、金手指、作者文风、可复用skill拆解这段长篇小说，并指出粗糙点和可迁移写法。",
+            "avoid": ["只列标签不解释原因", "脱离原文编造设定", "把局部片段误判成全书规律"],
+        },
+    )
+
+    return {
+        "story_overview": story_overview,
+        "protagonist_emotional_story": protagonist_emotional_story,
+        "worldbuilding": worldbuilding,
+        "golden_finger": golden_finger,
+        "author_style": author_style,
+        "reusable_skill": reusable_skill,
+        "analysis_warnings": warnings,
+        "analysis_keywords": keywords,
+        "million_word_strategy": {
+            "engine": "ai_multi_pass_layered",
+            "primary": "多轮AI分层精读",
+            "rag_role": "用于证据检索、人物/伏笔/设定回查，不替代主分析",
+            "mode": plan.mode,
+            "depth": plan.depth,
+        },
+    }
+
+
+def _style_voice(report: Dict[str, Any]) -> str:
+    style = report.get("style", {})
+    if isinstance(style, dict):
+        parts = [
+            str(style.get("tone", "")),
+            str(style.get("pacing", "")),
+            str(style.get("sentence", "")),
+        ]
+        voice = "；".join(item for item in parts if item)
+        if voice:
+            return voice
+    return "待模型判断"
 
 
 def format_long_context_chapter_summary(chapter: Chapter, payload: Dict[str, Any]) -> str:
@@ -1685,7 +2620,19 @@ def prune_book_extractions(session: Session, book_id: int) -> Dict[str, int]:
 
 
 def reset_book_analysis(session: Session, book_id: int) -> None:
-    for model in (Chunk, Character, Relation, Fact, Clue):
+    for model in (
+        Chunk,
+        Character,
+        Relation,
+        Fact,
+        Clue,
+        ChapterAnalysis,
+        StoryUnitAnalysis,
+        VolumeAnalysis,
+        BookAnalysisReport,
+        CharacterLedger,
+        ClueLedger,
+    ):
         records = session.exec(select(model).where(model.book_id == book_id)).all()
         for record in records:
             session.delete(record)

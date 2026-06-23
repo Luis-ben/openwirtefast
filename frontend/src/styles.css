@@ -1165,6 +1165,54 @@ pre {
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
 }
 
+.coreGrid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.coreCard {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-height: 180px;
+  padding: 12px;
+}
+
+.coreCard > strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+
+.coreCard p {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 7px 0;
+}
+
+.coreCard p span {
+  color: var(--muted);
+  display: block;
+  font-size: 11px;
+  margin-bottom: 2px;
+}
+
+.skillPrompt {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 10px;
+  padding: 12px;
+}
+
+.skillPrompt p {
+  color: var(--text);
+  line-height: 1.6;
+  margin-top: 6px;
+}
+
 .styleMeta {
   display: flex;
   flex-wrap: wrap;

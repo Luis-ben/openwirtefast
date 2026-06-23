@@ -40,6 +40,106 @@ class StyleProfile(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=now_utc)
 
 
+class ChapterAnalysis(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    chapter_id: Optional[int] = Field(default=None, index=True)
+    chapter_index: int = Field(index=True)
+    title: str = ""
+    story_summary: str = ""
+    protagonist_emotion: str = ""
+    worldbuilding: str = ""
+    golden_finger: str = ""
+    author_style: str = ""
+    skill_json: str = "{}"
+    quality_json: str = "{}"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class StoryUnitAnalysis(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    unit_index: int = Field(index=True)
+    chapter_start: int = Field(index=True)
+    chapter_end: int = Field(index=True)
+    title: str = ""
+    summary: str = ""
+    emotional_story: str = ""
+    worldbuilding: str = ""
+    golden_finger: str = ""
+    skill_json: str = "{}"
+    quality_json: str = "{}"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class VolumeAnalysis(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    volume_index: int = Field(index=True)
+    chapter_start: int = Field(index=True)
+    chapter_end: int = Field(index=True)
+    title: str = ""
+    summary: str = ""
+    protagonist_arc: str = ""
+    world_arc: str = ""
+    golden_finger_arc: str = ""
+    skill_json: str = "{}"
+    quality_json: str = "{}"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class BookAnalysisReport(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    mode: str = "deep_layered"
+    summary: str = ""
+    story_overview_json: str = "{}"
+    protagonist_emotional_story_json: str = "{}"
+    worldbuilding_json: str = "{}"
+    golden_finger_json: str = "{}"
+    author_style_json: str = "{}"
+    reusable_skill_json: str = "{}"
+    quality_json: str = "{}"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class CharacterLedger(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    name: str = Field(index=True)
+    role: str = ""
+    desire: str = ""
+    emotional_arc: str = ""
+    relationships_json: str = "[]"
+    evidence_json: str = "[]"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class ClueLedger(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    clue: str = Field(index=True)
+    introduced_chapter: Optional[int] = Field(default=None, index=True)
+    payoff_chapter: Optional[int] = Field(default=None, index=True)
+    status: str = "open"
+    setup: str = ""
+    payoff: str = ""
+    evidence_json: str = "[]"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
 class Chapter(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     book_id: int = Field(index=True)

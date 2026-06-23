@@ -41,6 +41,12 @@ def export_book_report_markdown(session: Session, book_id: int, output_dir: Path
     style_lessons = safe_json_loads(style_record.lessons_json, []) if style_record else []
     strategy = style_profile.get("analysis_strategy", {}) if isinstance(style_profile, dict) else {}
     arc_summaries = _record_list(style_profile.get("arc_summaries", [])) if isinstance(style_profile, dict) else []
+    story_overview = style_profile.get("story_overview", {}) if isinstance(style_profile, dict) else {}
+    protagonist_emotional_story = style_profile.get("protagonist_emotional_story", {}) if isinstance(style_profile, dict) else {}
+    worldbuilding = style_profile.get("worldbuilding", {}) if isinstance(style_profile, dict) else {}
+    golden_finger = style_profile.get("golden_finger", {}) if isinstance(style_profile, dict) else {}
+    author_style = style_profile.get("author_style", {}) if isinstance(style_profile, dict) else {}
+    reusable_skill = style_profile.get("reusable_skill", {}) if isinstance(style_profile, dict) else {}
     style_rows = [
         {"维度": "整体语气", "内容": style_profile.get("tone", "") if isinstance(style_profile, dict) else ""},
         {"维度": "节奏", "内容": style_profile.get("pacing", "") if isinstance(style_profile, dict) else ""},
@@ -60,6 +66,26 @@ def export_book_report_markdown(session: Session, book_id: int, output_dir: Path
         "",
         "## 全局总结",
         book.summary or "尚未生成全书总结。",
+        "",
+        "## 主编核心拆书卡",
+        "",
+        "### 讲了什么故事",
+        *_dict_lines(story_overview),
+        "",
+        "### 主角情感故事",
+        *_dict_lines(protagonist_emotional_story),
+        "",
+        "### 世界观",
+        *_dict_lines(worldbuilding),
+        "",
+        "### 金手指 / 核心能力",
+        *_dict_lines(golden_finger),
+        "",
+        "### 作者文风",
+        *_dict_lines(author_style),
+        "",
+        "### 可复用 Skill",
+        *_dict_lines(reusable_skill),
         "",
         "## 拆书策略",
         f"- 模式：{strategy.get('mode', '未记录') if isinstance(strategy, dict) else '未记录'}",
@@ -179,6 +205,62 @@ def _text_list(value: Any) -> list[str]:
         else:
             result.append(str(item))
     return [item for item in result if item]
+
+
+def _dict_lines(value: Any) -> list[str]:
+    if not isinstance(value, dict) or not value:
+        return ["暂无数据。"]
+    lines: list[str] = []
+    for key, item in value.items():
+        label = _label(key)
+        if isinstance(item, list):
+            if item:
+                lines.append(f"- **{label}**：" + "；".join(str(part) for part in item if str(part).strip()))
+            else:
+                lines.append(f"- **{label}**：")
+        elif isinstance(item, dict):
+            nested = "；".join(f"{_label(nested_key)}：{nested_value}" for nested_key, nested_value in item.items())
+            lines.append(f"- **{label}**：{nested}")
+        else:
+            lines.append(f"- **{label}**：{item}")
+    return lines or ["暂无数据。"]
+
+
+def _label(key: Any) -> str:
+    labels = {
+        "what_story": "故事",
+        "story_type": "类型",
+        "core_conflict": "核心冲突",
+        "reader_promise": "读者承诺",
+        "protagonist": "主角",
+        "outer_goal": "外在目标",
+        "inner_need": "内在需求",
+        "emotional_arc": "情感弧",
+        "key_relationships": "关键关系",
+        "turning_points": "关键转折",
+        "world_type": "世界类型",
+        "rules": "规则",
+        "power_structure": "势力结构",
+        "daily_texture": "日常质感",
+        "freshness": "新鲜点",
+        "risks": "风险",
+        "name": "名称",
+        "trigger": "触发",
+        "costs": "代价",
+        "growth_path": "成长路径",
+        "story_function": "故事功能",
+        "voice": "声音",
+        "narration": "叙述",
+        "dialogue": "对话",
+        "pacing": "节奏",
+        "description": "描写",
+        "signature_moves": "标志写法",
+        "use_when": "使用场景",
+        "steps": "步骤",
+        "prompt_template": "提示词模板",
+        "avoid": "避坑",
+    }
+    return labels.get(str(key), str(key))
 
 
 def _stage_lines(arcs: list[Dict[str, Any]]) -> list[str]:

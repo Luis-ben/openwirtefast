@@ -12,7 +12,19 @@ from backend.app.analyzer import (
     build_long_context_book_prompt,
     heuristic_chunk_analysis,
 )
-from backend.app.models import Chapter, Chunk, Fact, SourceBook, StyleProfile
+from backend.app.models import (
+    BookAnalysisReport,
+    CharacterLedger,
+    Chapter,
+    ChapterAnalysis,
+    Chunk,
+    ClueLedger,
+    Fact,
+    SourceBook,
+    StoryUnitAnalysis,
+    StyleProfile,
+    VolumeAnalysis,
+)
 from backend.app.utils import safe_json_loads
 
 
@@ -27,6 +39,19 @@ def test_analysis_plan_auto_selects_layered_for_long_books():
     assert plan.mode == "layered"
     assert plan.depth == "deep"
     assert plan.arc_chapters <= 8
+
+
+def test_analysis_plan_accepts_deep_layered_mode():
+    chapters = [
+        Chapter(book_id=1, chapter_index=index, title=f"第{index}章", content="林澈发现铜钱。" * 300)
+        for index in range(1, 12)
+    ]
+
+    plan = build_analysis_plan(chapters, mode="deep_layered", depth="deep")
+
+    assert plan.mode == "deep_layered"
+    assert plan.arc_chapters == 6
+    assert "主编级深拆" in plan.reason
 
 
 def test_balanced_excerpt_keeps_tail_chapters():
@@ -431,3 +456,224 @@ async def test_analyze_book_long_context_uses_editorial_prompt(monkeypatch):
     raw = safe_json_loads(profile.raw_json, {})
     assert raw["long_context"] is True
     assert len(FakeLLM.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_analyze_book_deep_layered_persists_editorial_layers(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    with Session(engine) as session:
+        book = SourceBook(title="百万字深拆", filename="deep.txt", file_path="deep.txt", status="parsed")
+        session.add(book)
+        session.commit()
+        session.refresh(book)
+        for index in range(1, 13):
+            session.add(
+                Chapter(
+                    book_id=book.id,
+                    chapter_index=index,
+                    title=f"铜钱暗号{index}",
+                    content=(f"第{index}章，林澈用铜钱能力追查旧街暗号，许晚逼他说出真实恐惧。\n" * 45),
+                )
+            )
+        session.commit()
+        book_id = book.id
+
+    @contextmanager
+    def session_factory():
+        with Session(engine) as session:
+            yield session
+
+    class DummyMemory:
+        def __init__(self, llm=None):
+            self.llm = llm
+
+        async def delete_book(self, book_id):
+            return None
+
+        async def add_chunks(self, session, chunks):
+            for chunk in chunks:
+                chunk.embedding_id = f"deep-{chunk.book_id}-{chunk.chunk_index}"
+                session.add(chunk)
+            session.commit()
+
+    class FakeLLM:
+        prompts = []
+
+        async def chat_json(self, system, user, fallback, temperature=0.3):
+            self.prompts.append(user)
+            if "全书总审" in user:
+                return {
+                    "summary": "这本书讲林澈用铜钱能力追查旧街暗号，在外部真相和内在恐惧之间逐步成长，最终把个人恐惧转成主动选择。",
+                    "story_overview": {
+                        "what_story": "林澈借铜钱能力追查旧街暗号，逐步接近旧案真相。",
+                        "story_type": "都市悬疑异能",
+                        "core_conflict": "真相追查与自我恐惧对撞",
+                        "reader_promise": "线索升级、能力限制和情感成长持续兑现",
+                    },
+                    "protagonist_emotional_story": {
+                        "protagonist": "林澈",
+                        "outer_goal": "查清旧街暗号",
+                        "inner_need": "承认自己的恐惧并主动选择",
+                        "emotional_arc": "从被暗号推着走到主动承担真相代价",
+                        "key_relationships": ["许晚逼他说出真实恐惧"],
+                        "turning_points": ["铜钱能力暴露限制"],
+                    },
+                    "worldbuilding": {
+                        "world_type": "旧街异能悬疑",
+                        "rules": ["铜钱只能指向被隐藏的情绪线索"],
+                        "power_structure": "旧街、巡夜司和暗号组织互相牵制",
+                        "daily_texture": "雨夜旧街、档案和街坊传闻",
+                        "freshness": "能力服务证词和情绪残留",
+                        "risks": ["规则需要持续稳定"],
+                    },
+                    "golden_finger": {
+                        "name": "铜钱感应",
+                        "trigger": "接触旧案物件",
+                        "rules": ["只能感应被隐藏的情绪残留"],
+                        "costs": ["会暴露主角恐惧"],
+                        "growth_path": "从被动感应到主动解读",
+                        "story_function": "推动线索、制造限制和爽点",
+                    },
+                    "author_style": {
+                        "voice": "清爽悬疑，短目标推进",
+                        "narration": "动作和心理交替",
+                        "dialogue": "对话带试探",
+                        "pacing": "每章一个线索推进",
+                        "description": "少量环境细节服务悬念",
+                        "signature_moves": ["物件钩子", "章尾暗号"],
+                    },
+                    "reusable_skill": {
+                        "name": "物件金手指悬疑推进法",
+                        "use_when": "需要用能力推动悬疑长线时",
+                        "steps": ["给物件能力", "设限制", "每章推进线索", "用代价推动情感"],
+                        "prompt_template": "用一个有限制的物件能力写悬疑章节。",
+                        "avoid": ["能力万能", "只解谜不成长"],
+                    },
+                    "characters": [
+                        {
+                            "name": "林澈",
+                            "role": "主角",
+                            "desire": "查清旧街暗号",
+                            "emotional_arc": "从逃避恐惧到主动承担",
+                            "relationships": ["许晚"],
+                            "evidence": ["许晚逼他说出真实恐惧"],
+                        }
+                    ],
+                    "clue_ledger": [
+                        {
+                            "clue": "旧街暗号来源",
+                            "introduced_chapter": 1,
+                            "payoff_chapter": None,
+                            "status": "open",
+                            "setup": "铜钱反复指向暗号",
+                            "payoff": "后续揭示旧案组织",
+                            "evidence": ["旧街暗号"],
+                        }
+                    ],
+                    "plot_arcs": ["旧街暗号线"],
+                    "logic_notes": ["铜钱能力有明确限制"],
+                    "writing_lessons": ["金手指必须有代价"],
+                    "roughness": ["需避免暗号重复"],
+                }
+            if "分卷/大故事" in user:
+                return {
+                    "title": "旧街暗号卷",
+                    "summary": "林澈从发现暗号到确认铜钱能力限制，完成第一轮追查。",
+                    "protagonist_arc": "从逃避到主动",
+                    "world_arc": "旧街秩序浮出水面",
+                    "golden_finger_arc": "铜钱感应从触发到限制明确",
+                    "style_arc": "短目标推进",
+                    "payoffs": ["确认铜钱异常"],
+                    "open_clues": ["暗号来源"],
+                    "roughness": [],
+                    "reusable_skill": {
+                        "name": "分卷能力升级法",
+                        "use_when": "能力要升级但不能失控",
+                        "steps": ["触发", "试错", "限制", "阶段兑现"],
+                        "prompt_template": "写一卷能力升级。",
+                        "avoid": ["无代价升级"],
+                    },
+                }
+            if "小故事单元" in user:
+                return {
+                    "title": "暗号追查小故事",
+                    "chapter_start": 1,
+                    "chapter_end": 6,
+                    "summary": "林澈围绕暗号追查，铜钱能力给出线索，也逼出他的恐惧。",
+                    "story_goal": "查清暗号含义",
+                    "protagonist_emotion": "从疑惑到承认恐惧",
+                    "worldbuilding": "旧街存在隐藏秩序",
+                    "golden_finger": "铜钱能感应暗号情绪",
+                    "payoffs": ["确认暗号有效"],
+                    "open_clues": ["暗号来源"],
+                    "roughness": [],
+                    "reusable_skill": {
+                        "name": "小故事线索闭环",
+                        "use_when": "3-8章小闭环",
+                        "steps": ["抛线索", "追查", "受阻", "局部兑现"],
+                        "prompt_template": "写一个线索小闭环。",
+                        "avoid": ["没有兑现"],
+                    },
+                    "evidence": ["旧街暗号"],
+                }
+            return {
+                "summary": "本章林澈用铜钱能力追查旧街暗号，目标明确，阻碍来自自身恐惧和外部隐瞒。",
+                "story": {
+                    "goal": "追查暗号",
+                    "conflict": "恐惧和隐瞒",
+                    "turn": "铜钱感应到情绪残留",
+                    "outcome": "获得下一条线索",
+                    "chapter_function": "线索推进",
+                },
+                "protagonist_emotion": "林澈从被动疑惑转向主动承认恐惧。",
+                "worldbuilding": "旧街存在暗号和隐藏秩序。",
+                "golden_finger": "铜钱能力能感应情绪残留，但会暴露恐惧。",
+                "author_style": "短句推进，物件钩子清晰，章尾留暗号。",
+                "key_events": ["铜钱感应", "追查暗号"],
+                "characters": [{"name": "林澈", "role": "主角", "motivation": "查清暗号", "state": "主动"}],
+                "facts": [{"type": "金手指", "content": "铜钱能感应情绪残留", "evidence": "铜钱能力"}],
+                "clues": [{"content": "旧街暗号来源", "payoff_hint": "后续揭示", "evidence": "旧街暗号"}],
+                "reusable_skill": {
+                    "name": "物件钩子章节法",
+                    "use_when": "用金手指推动单章",
+                    "steps": ["物件触发", "给出限制", "推动线索", "章尾留钩子"],
+                    "prompt_template": "用有限制物件能力写一章。",
+                    "avoid": ["能力无代价"],
+                },
+                "roughness": [],
+                "evidence": ["铜钱能力", "旧街暗号"],
+            }
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(analyzer, "session_for_analysis", session_factory)
+    monkeypatch.setattr(analyzer, "MemoryIndex", DummyMemory)
+    monkeypatch.setattr(analyzer, "LLMClient", FakeLLM)
+
+    result = await analyzer.analyze_book(book_id, lambda value, message: None, mode="deep_layered", depth="deep")
+
+    with Session(engine) as session:
+        chapter_analyses = session.exec(select(ChapterAnalysis).where(ChapterAnalysis.book_id == book_id)).all()
+        story_units = session.exec(select(StoryUnitAnalysis).where(StoryUnitAnalysis.book_id == book_id)).all()
+        volumes = session.exec(select(VolumeAnalysis).where(VolumeAnalysis.book_id == book_id)).all()
+        reports = session.exec(select(BookAnalysisReport).where(BookAnalysisReport.book_id == book_id)).all()
+        character_ledgers = session.exec(select(CharacterLedger).where(CharacterLedger.book_id == book_id)).all()
+        clue_ledgers = session.exec(select(ClueLedger).where(ClueLedger.book_id == book_id)).all()
+        profile = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id)).first()
+
+    assert result["analysis_strategy"]["mode"] == "deep_layered"
+    assert len(chapter_analyses) == 12
+    assert story_units
+    assert volumes
+    assert reports
+    assert character_ledgers and character_ledgers[0].name == "林澈"
+    assert clue_ledgers and "暗号" in clue_ledgers[0].clue
+    raw = safe_json_loads(profile.raw_json, {})
+    assert raw["deep_layered"] is True
+    assert raw["golden_finger"]["name"] == "铜钱感应"
+    assert any("小故事单元" in prompt for prompt in FakeLLM.prompts)
+    assert any("分卷/大故事" in prompt for prompt in FakeLLM.prompts)
+    assert any("全书总审" in prompt for prompt in FakeLLM.prompts)

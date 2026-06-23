@@ -40,6 +40,22 @@ def test_export_book_report_markdown(tmp_path):
                 "hooks": ["秘密揭露"],
                 "conflicts": ["阵营对抗"],
                 "reader_rewards": ["阶段奖励"],
+                "story_overview": {
+                    "what_story": "林澈追查旧街铜钱秘密。",
+                    "story_type": "都市异能",
+                    "core_conflict": "旧街秘密与主角选择",
+                    "reader_promise": "线索兑现",
+                },
+                "protagonist_emotional_story": {
+                    "protagonist": "林澈",
+                    "outer_goal": "查清铜钱",
+                    "inner_need": "学会承担",
+                    "emotional_arc": "从逃避到主动",
+                },
+                "worldbuilding": {"world_type": "旧街异能", "rules": ["铜钱会发光"]},
+                "golden_finger": {"name": "铜钱", "rules": ["提示隐藏线索"]},
+                "author_style": {"voice": "快节奏清爽", "signature_moves": ["章尾钩子"]},
+                "reusable_skill": {"name": "物件钩子法", "steps": ["给物件", "设限制", "推线索"]},
             },
             ["每章建立目标与阻碍"],
         )
@@ -51,6 +67,9 @@ def test_export_book_report_markdown(tmp_path):
     assert "# 旧街拆书 拆书报告" in content
     assert "全书围绕旧街秘密推进。" in content
     assert "快节奏" in content
+    assert "主编核心拆书卡" in content
+    assert "林澈追查旧街铜钱秘密。" in content
+    assert "物件钩子法" in content
     assert "高层写作样本" in content
     assert "每章建立目标与阻碍" in content
     assert "主角发现铜钱。" in content
