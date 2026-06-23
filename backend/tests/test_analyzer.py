@@ -9,6 +9,7 @@ from backend.app.analyzer import (
     balanced_excerpt,
     build_analysis_plan,
     build_book_report_prompt,
+    build_long_context_book_prompt,
     heuristic_chunk_analysis,
 )
 from backend.app.models import Chapter, Chunk, Fact, SourceBook, StyleProfile
@@ -71,6 +72,33 @@ def test_book_report_prompt_uses_arc_cards_and_tail_catalog():
     assert "后半部真相兑现" in prompt
     assert "第40章" in prompt
     assert "不要只看前半部" in prompt
+
+
+def test_long_context_prompt_prefers_editorial_reading_over_labels():
+    plan = AnalysisPlan(
+        mode="long_context",
+        depth="standard",
+        reason="test",
+        total_chars=20000,
+        chapter_count=3,
+        chunk_chars=12000,
+        chunk_overlap=200,
+        arc_chapters=12,
+        parallel_chunks=2,
+        long_context_chars=128000,
+    )
+
+    prompt = build_long_context_book_prompt(
+        "清爽拆书",
+        "第1章原文",
+        {"total_words": 10000, "chapter_count": 3, "avg_chapter_words": 3333},
+        plan,
+    )
+
+    assert "长上下文方式精读" in prompt
+    assert "先把它当作完整作品读" in prompt
+    assert "不要把每个字段写成空泛标签" in prompt
+    assert "rough_points" in prompt
 
 
 def test_heuristic_chunk_analysis_extracts_clean_logic_entities():
@@ -275,3 +303,131 @@ async def test_analyze_book_layered_pipeline_persists_hierarchy(monkeypatch):
 
     # 验证prompt中确实覆盖了后段章节
     assert any("第36章" in prompt for prompt in FakeLLM.prompts if "全书拆书报告" in prompt)
+
+
+@pytest.mark.asyncio
+async def test_analyze_book_long_context_uses_editorial_prompt(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    with Session(engine) as session:
+        book = SourceBook(title="长上下文书", filename="longctx.txt", file_path="longctx.txt", status="parsed")
+        session.add(book)
+        session.commit()
+        session.refresh(book)
+        for index in range(1, 4):
+            session.add(
+                Chapter(
+                    book_id=book.id,
+                    chapter_index=index,
+                    title=f"清爽推进{index}",
+                    content=(f"林澈追查铜钱，许晚留下第{index}个暗号。\n" * 30),
+                )
+            )
+        session.commit()
+        book_id = book.id
+
+    @contextmanager
+    def session_factory():
+        with Session(engine) as session:
+            yield session
+
+    class DummyMemory:
+        def __init__(self, llm=None):
+            self.llm = llm
+
+        async def delete_book(self, book_id):
+            return None
+
+        async def add_chunks(self, session, chunks):
+            for chunk in chunks:
+                chunk.embedding_id = f"long-{chunk.book_id}-{chunk.chunk_index}"
+                session.add(chunk)
+            session.commit()
+
+    class FakeLLM:
+        prompts = []
+
+        async def chat_json(self, system, user, fallback, temperature=0.3):
+            self.prompts.append(user)
+            assert "长上下文方式精读" in user
+            return {
+                "summary": "整书以铜钱暗号作为清爽钩子，逐章推进目标、阻碍和兑现。",
+                "reader_experience": {
+                    "core_hook": "暗号持续升级",
+                    "emotional_curve": "疑问到确认",
+                    "refreshing_points": ["目标明确"],
+                    "rough_points": [],
+                },
+                "structure": {
+                    "main_desire": "查清铜钱秘密",
+                    "pressure_engine": "暗号逐章逼近",
+                    "stage_design": ["1-3章：发现暗号-追查-确认方向"],
+                    "theme_promise": "真相会被行动一点点换来",
+                },
+                "chapters": [
+                    {
+                        "chapter_index": index,
+                        "title": f"清爽推进{index}",
+                        "summary": f"第{index}章用暗号推动追查，目标清楚，结尾留下下一步。",
+                        "chapter_role": "线索推进",
+                        "key_events": ["发现暗号"],
+                        "character_moves": ["林澈从疑惑转为主动追查"],
+                        "logic_chain": ["暗号出现->林澈追查->获得新方向"],
+                        "open_clues": ["暗号来源"],
+                        "payoffs": ["确认铜钱异常"],
+                        "craft_notes": ["短目标驱动章节"],
+                        "characters": [{"name": "林澈", "role": "主角", "motivation": "查清秘密", "state": "主动"}],
+                        "facts": [{"type": "线索", "content": "铜钱暗号逐章出现", "evidence": "暗号"}],
+                        "clues": [{"content": "暗号来源未明", "payoff_hint": "后续揭示"}],
+                    }
+                    for index in range(1, 4)
+                ],
+                "plot_arcs": [
+                    {
+                        "title": "铜钱暗号线",
+                        "chapter_start": 1,
+                        "chapter_end": 3,
+                        "goal": "查清铜钱",
+                        "conflict": "信息不足",
+                        "payoff": "确认方向",
+                        "craft": "递进钩子",
+                    }
+                ],
+                "characters": [{"name": "林澈", "role": "主角", "motivation": "查清秘密", "state": "主动"}],
+                "facts": [{"type": "主线", "content": "铜钱暗号是主线线索", "evidence": "暗号"}],
+                "clues": [{"content": "暗号来源未明", "payoff_hint": "后续揭示"}],
+                "style": {
+                    "tone": "清爽",
+                    "pacing": "紧凑",
+                    "sentence": "短句推进",
+                    "hooks": ["暗号"],
+                    "conflicts": ["追查"],
+                    "reader_rewards": ["线索兑现"],
+                },
+                "logic_notes": ["暗号逐章推进"],
+                "writing_lessons": ["用一个清晰物件承载连续钩子"],
+                "improvement_notes": ["减少标签化描述"],
+            }
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(analyzer, "session_for_analysis", session_factory)
+    monkeypatch.setattr(analyzer, "MemoryIndex", DummyMemory)
+    monkeypatch.setattr(analyzer, "LLMClient", FakeLLM)
+
+    result = await analyzer.analyze_book(book_id, lambda value, message: None, mode="long_context", depth="standard")
+
+    with Session(engine) as session:
+        book = session.get(SourceBook, book_id)
+        first_chapter = session.exec(select(Chapter).where(Chapter.book_id == book_id, Chapter.chapter_index == 1)).one()
+        profile = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id)).first()
+
+    assert result["analysis_strategy"]["mode"] == "long_context"
+    assert book.status == "analyzed"
+    assert "清爽钩子" in book.summary
+    assert "短目标驱动章节" in first_chapter.summary
+    raw = safe_json_loads(profile.raw_json, {})
+    assert raw["long_context"] is True
+    assert len(FakeLLM.prompts) == 1

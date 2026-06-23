@@ -23,20 +23,19 @@ from .rag import MemoryIndex
 from .utils import count_cjk_words, json_dumps, to_int, top_keywords
 
 
-SYSTEM_ANALYST = """你是顶级网文拆书分析师，专注Story Grid场景分析和可学习技法提取。
+SYSTEM_ANALYST = """你是资深长篇小说主编、网文拆书分析师和创作教练。
 
 核心任务：
-1. 场景分析（Scene Analysis）：每个场景必须有Goal目标-Conflict冲突-Outcome结果
-2. 因果链（Cause-Effect）：每个事件标注原因和结果，形成因果链条
-3. 人物弧光（Character Arc）：追踪人物状态变化，具体互动行为
-4. 钩子爽点（Hook & Payoff）：标注悬念、反转、爽点、情绪奖励
-5. 可学技法（Learnable Techniques）：提取可复用的写作模式
-6. 诊断建议（Diagnosis）：指出问题和可学习点
+1. 先读懂作品：主线欲望、阶段压力、人物选择、情绪体验和主题承诺。
+2. 再拆结构：场景目标、冲突、转折、因果链、伏笔投放与回收。
+3. 最后转成创作方法：提炼可迁移的写法、节奏、钩子和人物推进模板。
 
 输出要求：
-- 具体行为：不用"关联/相关"等模糊词，要有谁-对谁-做什么-为什么-结果
-- 原文证据：关键判断必须引用原文片段
-- 可执行模板：技法要能直接套用到下次写作
+- 少堆术语，多给结论：每条判断都要能回答“作者为什么这么写、读者为什么会继续看”。
+- 具体行为：不用"关联/相关"等模糊词，要有谁-对谁-做什么-为什么-结果。
+- 原文证据：关键判断引用短证据，不要大段复述原文。
+- 可执行模板：技法要能直接套用到下一次写作。
+- 保持清爽、精炼、准确；不要为了显得技术化而输出粗糙标签。
 - JSON格式输出"""
 
 
@@ -172,6 +171,18 @@ async def analyze_book(
         # 1.3 清理旧数据
         reset_book_analysis(session, book_id)
         await memory.delete_book(book_id)
+
+        if plan.mode == "long_context":
+            return await analyze_book_long_context(
+                session=session,
+                book=book,
+                chapters=chapters,
+                code_stats=code_stats,
+                plan=plan,
+                llm=llm,
+                memory=memory,
+                progress_cb=progress_cb,
+            )
 
         # ═══════════════════════════════════════════════
         # Layer 2: AI理解层
@@ -321,6 +332,119 @@ async def analyze_book(
             "code_stats": code_stats,
             "analysis_strategy": asdict(plan),
         }
+
+
+async def analyze_book_long_context(
+    session: Session,
+    book: SourceBook,
+    chapters: List[Chapter],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+    llm: LLMClient,
+    memory: MemoryIndex,
+    progress_cb,
+) -> Dict[str, Any]:
+    """Analyze a book with one long-context editorial pass, then persist the same artifacts as layered mode."""
+    progress_cb(12, "使用长上下文精读整书...")
+    source_payload = build_long_context_source(chapters, plan)
+    prompt = build_long_context_book_prompt(book.title, source_payload, code_stats, plan)
+    report = await llm.chat_json(
+        SYSTEM_ANALYST,
+        prompt,
+        fallback=heuristic_long_context_report(book.title, chapters, code_stats, plan),
+        temperature=0.25,
+    )
+
+    progress_cb(48, "整理长上下文拆书结果...")
+    chapter_payloads = _chapter_payload_map(report.get("chapters", []))
+    chapter_cards: List[Dict[str, Any]] = []
+    for chapter in chapters:
+        payload = chapter_payloads.get(chapter.chapter_index, {})
+        chapter.summary = format_long_context_chapter_summary(chapter, payload)
+        chapter.word_count = count_cjk_words(chapter.content or "")
+        session.add(chapter)
+        persist_extractions(
+            session,
+            book_id=book.id,
+            project_id=None,
+            chapter_no=chapter.chapter_index,
+            data=payload,
+        )
+        chapter_cards.append(
+            {
+                "chapter_index": chapter.chapter_index,
+                "title": chapter.title,
+                "word_count": chapter.word_count,
+                "summary": chapter.summary,
+                "card": payload,
+            }
+        )
+    session.commit()
+
+    progress_cb(68, "构建长文本RAG索引...")
+    chunks: List[Chunk] = []
+    for chapter in chapters:
+        parts = chunk_text_smart(
+            chapter.content or "",
+            max_chars=max(2600, min(6000, plan.chunk_chars)),
+            overlap=plan.chunk_overlap,
+            prefer_sentence_boundary=True,
+        )
+        for content in parts:
+            chunk_model = Chunk(
+                book_id=book.id,
+                chapter_id=chapter.id,
+                chunk_index=len(chunks) + 1,
+                content=content,
+                summary=_first_line(chapter.summary),
+            )
+            session.add(chunk_model)
+            chunks.append(chunk_model)
+    session.commit()
+    await memory.add_chunks(session, chunks)
+
+    progress_cb(84, "写入人物、伏笔和风格档案...")
+    persist_extractions(session, book_id=book.id, project_id=None, chapter_no=None, data=report)
+    style_payload = report.get("style", {}) if isinstance(report.get("style"), dict) else {}
+    style_payload.update(
+        {
+            "analysis_strategy": asdict(plan),
+            "code_stats": code_stats,
+            "long_context": True,
+            "structure": report.get("structure", {}),
+            "plot_arcs": report.get("plot_arcs", []),
+            "logic_notes": report.get("logic_notes", []),
+            "writing_lessons": report.get("writing_lessons", []),
+            "improvement_notes": report.get("improvement_notes", []),
+            "chapter_outline": [
+                {
+                    "chapter_index": item["chapter_index"],
+                    "title": item["title"],
+                    "summary": _first_line(item["summary"]),
+                }
+                for item in chapter_cards
+            ],
+        }
+    )
+
+    book.summary = str(report.get("summary") or report.get("book_summary") or "")
+    book.style_profile_json = json_dumps(style_payload)
+    book.status = "analyzed"
+    book.chapter_count = len(chapters)
+    book.word_count = sum(chapter.word_count for chapter in chapters)
+    book.updated_at = now_utc()
+    session.add(book)
+    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []))
+    session.commit()
+
+    progress_cb(100, f"长上下文拆书完成！共 {book.word_count} 字")
+    return {
+        "book_id": book.id,
+        "summary": book.summary,
+        "style_profile": style_payload,
+        "code_stats": code_stats,
+        "analysis_strategy": asdict(plan),
+    }
 
 
 async def analyze_chapter_chunks_v2(
@@ -678,6 +802,232 @@ def build_book_report_prompt_v2(
 
 章节目录摘要（长书会保留首尾和等距章节，阶段卡覆盖全书）：
 {chapter_catalog}"""
+
+
+def build_long_context_source(chapters: List[Chapter], plan: AnalysisPlan) -> str:
+    budget = max(12000, int(plan.long_context_chars * 0.58))
+    total_chars = sum(len(chapter.content or "") for chapter in chapters)
+    if total_chars <= budget:
+        return "\n\n".join(
+            f"【第{chapter.chapter_index}章《{chapter.title}》】\n{chapter.content or ''}"
+            for chapter in chapters
+        )
+
+    per_chapter = max(900, budget // max(1, len(chapters)))
+    return "\n\n".join(
+        f"【第{chapter.chapter_index}章《{chapter.title}》】\n{_chapter_excerpt(chapter.content or '', per_chapter)}"
+        for chapter in chapters
+    )
+
+
+def build_long_context_book_prompt(
+    title: str,
+    source_payload: str,
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> str:
+    stats_section = f"""
+代码层统计（只作为辅助，不要替代阅读判断）：
+- 总字数：{code_stats.get('total_words', 0)}
+- 章节数：{code_stats.get('chapter_count', 0)}
+- 平均章长：{code_stats.get('avg_chapter_words', 0)} 字
+- 平均句长：{code_stats.get('avg_sentence_length', 0)} 字
+- 对话占比：{code_stats.get('estimated_dialogue_ratio', 0) * 100:.1f}%
+"""
+
+    return f"""请用长上下文方式精读这本小说，输出清爽、准确、可执行的 JSON 拆书报告。
+
+你的工作方式：
+1. 先把它当作完整作品读，判断读者体验、主线欲望、阶段压力和主题承诺。
+2. 再拆章节和阶段，不要把每个字段写成空泛标签。
+3. 只提炼能帮助原创写作的结构和方法，不仿写、不复述长段原文。
+4. 如果原文信息不足，明确写“不确定”，不要编造。
+
+分析模式：{plan.mode} / {plan.depth}
+书名：{title}
+
+{stats_section}
+
+输出格式：
+{{
+  "summary": "全书精读总结，覆盖开端、中段、后段和结局/最新进展，300-600字",
+  "reader_experience": {{
+    "core_hook": "读者为什么会继续看",
+    "emotional_curve": "情绪曲线如何变化",
+    "refreshing_points": ["清爽/高级/有效的写法"],
+    "rough_points": ["显得粗糙、套路或拖沓的地方"]
+  }},
+  "structure": {{
+    "main_desire": "主角或作品的核心欲望",
+    "pressure_engine": "持续制造压力的机制",
+    "stage_design": ["阶段1：目标-阻碍-兑现", "阶段2：目标-阻碍-兑现"],
+    "theme_promise": "作品承诺给读者的主题和情绪"
+  }},
+  "chapters": [
+    {{
+      "chapter_index": 1,
+      "title": "章节名",
+      "summary": "本章发生了什么，重点写目标-冲突-结果，80-180字",
+      "chapter_role": "本章在全书中的功能",
+      "key_events": ["具体事件"],
+      "character_moves": ["谁做了什么，状态如何变化"],
+      "logic_chain": ["原因->行动->结果"],
+      "open_clues": ["未回收伏笔"],
+      "payoffs": ["本章兑现"],
+      "craft_notes": ["可学习写法"],
+      "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"章末状态","notes":"证据或说明"}}],
+      "relations": [{{"source":"人物A","target":"人物B","type":"关系变化","evidence":"短证据"}}],
+      "facts": [{{"type":"设定/人物/因果/时间线","content":"事实","evidence":"短证据"}}],
+      "clues": [{{"content":"伏笔","payoff_hint":"可能回收方向"}}]
+    }}
+  ],
+  "plot_arcs": [
+    {{"title":"阶段/故事线","chapter_start":1,"chapter_end":10,"goal":"目标","conflict":"阻碍","payoff":"兑现","craft":"结构写法"}}
+  ],
+  "characters": [{{"name":"人物","role":"定位","motivation":"核心动机","state":"阶段状态","notes":"人物弧判断"}}],
+  "relations": [{{"source":"人物A","target":"人物B","type":"关系","evidence":"短证据"}}],
+  "facts": [{{"type":"设定/因果/时间线","content":"关键事实","evidence":"短证据"}}],
+  "clues": [{{"content":"长线伏笔","payoff_hint":"回收方向"}}],
+  "style": {{
+    "tone": "整体语气",
+    "pacing": "节奏",
+    "sentence": "句式",
+    "dialogue_ratio": "对话比例判断",
+    "description_ratio": "描写比例判断",
+    "hooks": ["常用钩子"],
+    "conflicts": ["冲突类型"],
+    "reader_rewards": ["读者奖励"]
+  }},
+  "logic_notes": ["因果、时间线、设定约束、伏笔回收方式"],
+  "writing_lessons": ["能直接迁移到原创项目的写法"],
+  "improvement_notes": ["如果要写得更清爽、更高级，应改进什么"]
+}}
+
+【原文/长上下文材料】
+{source_payload}"""
+
+
+def heuristic_long_context_report(
+    title: str,
+    chapters: List[Chapter],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    chapter_cards = [
+        {
+            "chapter_index": chapter.chapter_index,
+            "title": chapter.title,
+            "word_count": count_cjk_words(chapter.content or ""),
+            "summary": _trim(" ".join((chapter.content or "").split()), 220),
+            "card": {},
+        }
+        for chapter in chapters
+    ]
+    first_level_arcs = [
+        heuristic_arc_card(
+            chapter_cards[index : index + max(1, plan.arc_chapters)],
+            chapter_cards[index]["chapter_index"],
+            chapter_cards[min(len(chapter_cards) - 1, index + max(1, plan.arc_chapters) - 1)]["chapter_index"],
+            level=1,
+        )
+        for index in range(0, len(chapter_cards), max(1, plan.arc_chapters))
+    ]
+    report = heuristic_book_report(chapter_cards, first_level_arcs, [], plan)
+    report.update(
+        {
+            "summary": report.get("summary") or f"{title} 的长上下文兜底拆书摘要。",
+            "reader_experience": {
+                "core_hook": "演示/兜底模式下只能依据文本统计和章节摘录判断。",
+                "emotional_curve": "需要真实长上下文模型进一步判断。",
+                "refreshing_points": [],
+                "rough_points": ["未调用真实模型，分析深度有限"],
+            },
+            "structure": {
+                "main_desire": "待模型精读确认",
+                "pressure_engine": "待模型精读确认",
+                "stage_design": [item.get("summary", "") for item in first_level_arcs[:6]],
+                "theme_promise": "待模型精读确认",
+            },
+            "chapters": [
+                {
+                    "chapter_index": item["chapter_index"],
+                    "title": item["title"],
+                    "summary": item["summary"],
+                    "chapter_role": "兜底章节摘要",
+                    "key_events": [],
+                    "character_moves": [],
+                    "logic_chain": [],
+                    "open_clues": [],
+                    "payoffs": [],
+                    "craft_notes": [],
+                }
+                for item in chapter_cards
+            ],
+        }
+    )
+    return report
+
+
+def format_long_context_chapter_summary(chapter: Chapter, payload: Dict[str, Any]) -> str:
+    if not payload:
+        return "\n".join(
+            [
+                f"第{chapter.chapter_index}章《{chapter.title}》",
+                f"摘要：{_trim(' '.join((chapter.content or '').split()), 260)}",
+                "结构功能：待长上下文模型补充",
+            ]
+        )
+    lines = [
+        f"第{chapter.chapter_index}章《{payload.get('title') or chapter.title}》",
+        f"摘要：{payload.get('summary', '')}",
+        f"结构功能：{payload.get('chapter_role', '')}",
+    ]
+    for label, key in [
+        ("关键事件", "key_events"),
+        ("人物推进", "character_moves"),
+        ("因果链", "logic_chain"),
+        ("开放伏笔", "open_clues"),
+        ("兑现", "payoffs"),
+        ("可学写法", "craft_notes"),
+    ]:
+        values = _as_text_list(payload.get(key, []), limit=6)
+        if values:
+            lines.append(f"{label}：" + "；".join(values))
+    return "\n".join([line for line in lines if line and not line.endswith("：")])[:5000]
+
+
+def _chapter_payload_map(items: Any) -> Dict[int, Dict[str, Any]]:
+    mapped: Dict[int, Dict[str, Any]] = {}
+    if not isinstance(items, list):
+        return mapped
+    for fallback_index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        chapter_index = to_int(
+            item.get("chapter_index") or item.get("chapter_no") or item.get("index"),
+            fallback_index,
+        )
+        mapped[chapter_index] = item
+    return mapped
+
+
+def _chapter_excerpt(text: str, limit: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    head_len = max(260, int(limit * 0.45))
+    tail_len = max(260, int(limit * 0.35))
+    middle_len = max(120, limit - head_len - tail_len - 80)
+    middle_start = max(0, len(cleaned) // 2 - middle_len // 2)
+    return "\n".join(
+        [
+            cleaned[:head_len],
+            "【中段节选】",
+            cleaned[middle_start : middle_start + middle_len],
+            "【末段节选】",
+            cleaned[-tail_len:],
+        ]
+    )[:limit]
 
 
 def format_chapter_card(chapter: Chapter, card: Dict[str, Any]) -> str:
