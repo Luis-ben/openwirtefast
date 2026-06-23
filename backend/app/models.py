@@ -1,0 +1,213 @@
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlmodel import Field, SQLModel
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class SourceBook(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str
+    filename: str
+    file_path: str
+    status: str = "uploaded"
+    word_count: int = 0
+    chapter_count: int = 0
+    summary: str = ""
+    style_profile_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class StyleProfile(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    profile_type: str = "book"
+    tone: str = ""
+    pacing: str = ""
+    sentence: str = ""
+    dialogue_ratio: str = ""
+    description_ratio: str = ""
+    hooks_json: str = "[]"
+    conflicts_json: str = "[]"
+    reader_rewards_json: str = "[]"
+    lessons_json: str = "[]"
+    raw_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class Chapter(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    chapter_index: int
+    title: str
+    content: str
+    summary: str = ""
+    word_count: int = 0
+    created_at: datetime = Field(default_factory=now_utc)
+
+
+class Chunk(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: int = Field(index=True)
+    chapter_id: Optional[int] = Field(default=None, index=True)
+    chunk_index: int
+    content: str
+    summary: str = ""
+    embedding_id: str = Field(default="", index=True)
+
+
+class Character(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: Optional[int] = Field(default=None, index=True)
+    project_id: Optional[int] = Field(default=None, index=True)
+    name: str = Field(index=True)
+    role: str = ""
+    motivation: str = ""
+    state: str = ""
+    first_seen: str = ""
+    notes: str = ""
+
+
+class Relation(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: Optional[int] = Field(default=None, index=True)
+    project_id: Optional[int] = Field(default=None, index=True)
+    source_name: str
+    target_name: str
+    relation_type: str
+    evidence: str = ""
+
+
+class Fact(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: Optional[int] = Field(default=None, index=True)
+    project_id: Optional[int] = Field(default=None, index=True)
+    chapter_no: Optional[int] = Field(default=None, index=True)
+    fact_type: str = "general"
+    content: str
+    status: str = "active"
+    evidence: str = ""
+    created_at: datetime = Field(default_factory=now_utc)
+
+
+class Clue(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    book_id: Optional[int] = Field(default=None, index=True)
+    project_id: Optional[int] = Field(default=None, index=True)
+    introduced_chapter: Optional[int] = None
+    resolved_chapter: Optional[int] = None
+    content: str
+    status: str = "open"
+    payoff_hint: str = ""
+
+
+class TrendSnapshot(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    source: str
+    captured_at: datetime = Field(default_factory=now_utc)
+    raw_json: str = "[]"
+    analysis_json: str = "{}"
+
+
+class WritingProject(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str
+    genre: str = ""
+    audience: str = ""
+    protagonist: str = ""
+    requirements: str = ""
+    taboo: str = ""
+    target_words: int = 0
+    style_reference_book_id: Optional[int] = Field(default=None, index=True)
+    bible: str = ""
+    outline: str = ""
+    status: str = "created"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class PlotArc(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(index=True)
+    arc_type: str = "major"
+    title: str
+    chapter_start: int = 1
+    chapter_end: int = 1
+    goal: str = ""
+    conflict: str = ""
+    payoff: str = ""
+    status: str = "planned"
+    order_index: int = 0
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class SceneCard(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(index=True)
+    chapter_no: int = Field(index=True)
+    scene_index: int = 1
+    title: str = ""
+    pov: str = ""
+    location: str = ""
+    goal: str = ""
+    obstacle: str = ""
+    conflict: str = ""
+    turn: str = ""
+    hook: str = ""
+    status: str = "planned"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class ChapterPlan(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(index=True)
+    chapter_no: int = Field(index=True)
+    title: str = ""
+    arc: str = ""
+    brief: str = ""
+    detailed: str = ""
+    status: str = "planned"
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class Draft(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(index=True)
+    chapter_no: int = Field(index=True)
+    title: str = ""
+    content: str = ""
+    summary: str = ""
+    word_count: int = 0
+    version: int = 1
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class QualityReport(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(index=True)
+    chapter_no: int = Field(index=True)
+    draft_id: Optional[int] = Field(default=None, index=True)
+    score: int = 0
+    report_json: str = "{}"
+    created_at: datetime = Field(default_factory=now_utc)
+
+
+class Job(SQLModel, table=True):
+    id: str = Field(primary_key=True)
+    job_type: str
+    status: str = "queued"
+    progress: int = 0
+    message: str = ""
+    result_json: str = "{}"
+    error: str = ""
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)

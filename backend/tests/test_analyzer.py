@@ -1,0 +1,277 @@
+from contextlib import contextmanager
+
+import pytest
+from sqlmodel import Session, SQLModel, create_engine, select
+
+from backend.app import analyzer
+from backend.app.analyzer import (
+    AnalysisPlan,
+    balanced_excerpt,
+    build_analysis_plan,
+    build_book_report_prompt,
+    heuristic_chunk_analysis,
+)
+from backend.app.models import Chapter, Chunk, Fact, SourceBook, StyleProfile
+from backend.app.utils import safe_json_loads
+
+
+def test_analysis_plan_auto_selects_layered_for_long_books():
+    chapters = [
+        Chapter(book_id=1, chapter_index=index, title=f"第{index}章", content="林澈发现铜钱。" * 600)
+        for index in range(1, 20)
+    ]
+
+    plan = build_analysis_plan(chapters, mode="auto", depth="deep")
+
+    assert plan.mode == "layered"
+    assert plan.depth == "deep"
+    assert plan.arc_chapters <= 8
+
+
+def test_balanced_excerpt_keeps_tail_chapters():
+    lines = [f"第{index}章：阶段事件 {index}" for index in range(1, 101)]
+
+    excerpt = balanced_excerpt(lines, max_chars=420)
+
+    assert "第1章" in excerpt
+    assert "第100章" in excerpt
+    assert len(excerpt) <= 420
+
+
+def test_book_report_prompt_uses_arc_cards_and_tail_catalog():
+    plan = AnalysisPlan(
+        mode="layered",
+        depth="standard",
+        reason="test",
+        total_chars=100000,
+        chapter_count=40,
+        chunk_chars=3200,
+        chunk_overlap=180,
+        arc_chapters=12,
+        parallel_chunks=2,
+        long_context_chars=45000,
+    )
+    chapter_cards = [
+        {
+            "chapter_index": index,
+            "title": f"压力升级{index}",
+            "word_count": 3000,
+            "summary": f"第{index}章摘要，主线继续推进。",
+            "card": {},
+        }
+        for index in range(1, 41)
+    ]
+    arc_cards = [
+        {"title": "第一阶段", "chapter_start": 1, "chapter_end": 20, "summary": "前半部目标建立。"},
+        {"title": "第二阶段", "chapter_start": 21, "chapter_end": 40, "summary": "后半部真相兑现。"},
+    ]
+
+    prompt = build_book_report_prompt("测试长书", chapter_cards, arc_cards, plan)
+
+    assert "后半部真相兑现" in prompt
+    assert "第40章" in prompt
+    assert "不要只看前半部" in prompt
+
+
+def test_heuristic_chunk_analysis_extracts_clean_logic_entities():
+    text = (
+        '几个后辈一起惨叫明彦师叔明彦老道士一挥袍袖无形剑气挡开风雪'
+        '后辈问起北极夜摩之天主人的厉害明彦提到玉散人古魔头和七杀琴古音'
+        '后来李珣在水底想起单智又恨声说血散人的血魇阴毒诡谲'
+    )
+
+    data = heuristic_chunk_analysis(text)
+
+    # 验证新schema必需字段
+    assert 'scene_analysis' in data
+    assert 'goal' in data['scene_analysis']
+    assert 'conflict' in data['scene_analysis']
+    assert 'outcome' in data['scene_analysis']
+
+    assert 'causal_chain' in data
+    assert isinstance(data['causal_chain'], list)
+
+    assert 'characters' in data
+    assert isinstance(data['characters'], list)
+    names = {item.get('name', '') for item in data.get('characters', []) if isinstance(item, dict)}
+    assert len(names) >= 2  # fallback应该提取到至少2个人物
+
+    assert 'hooks_payoffs' in data
+    assert isinstance(data['hooks_payoffs'], list)
+
+    assert 'technique_templates' in data
+    assert isinstance(data['technique_templates'], list)
+
+    assert 'diagnosis' in data
+    assert 'strengths' in data['diagnosis']
+    assert 'issues' in data['diagnosis']
+    assert 'learnings' in data['diagnosis']
+    assert 'next_time' in data['diagnosis']
+
+    # 验证不包含错误提取的词
+    assert not {'低声', '皮笑脸', '通玄界都'}.intersection(names)
+
+
+@pytest.mark.asyncio
+async def test_analyze_book_layered_pipeline_persists_hierarchy(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    with Session(engine) as session:
+        book = SourceBook(title="长书拆解", filename="long.txt", file_path="long.txt", status="parsed")
+        session.add(book)
+        session.commit()
+        session.refresh(book)
+        for index in range(1, 37):
+            session.add(
+                Chapter(
+                    book_id=book.id,
+                    chapter_index=index,
+                    title=f"压力升级{index}",
+                    content=(f"第{index}章，林澈追查铜钱，许晚留下第{index}个暗号。\n" * 120),
+                )
+            )
+        session.add(Chunk(book_id=book.id, chunk_index=999, content="旧chunk不应保留"))
+        session.add(Fact(book_id=book.id, fact_type="旧事实", content="旧事实不应保留"))
+        session.commit()
+        book_id = book.id
+
+    @contextmanager
+    def session_factory():
+        with Session(engine) as session:
+            yield session
+
+    class DummyMemory:
+        def __init__(self, llm=None):
+            self.llm = llm
+
+        async def delete_book(self, book_id):
+            return None
+
+        async def add_chunks(self, session, chunks):
+            for chunk in chunks:
+                chunk.embedding_id = f"test-{chunk.book_id}-{chunk.chunk_index}"
+                session.add(chunk)
+            session.commit()
+
+    class FakeLLM:
+        prompts = []
+
+        async def chat_json(self, system, user, fallback, temperature=0.3):
+            self.prompts.append(user)
+            if "全书拆书报告" in user:
+                return {
+                    "summary": "全书覆盖前半部目标建立，并在第36章附近完成后段真相推进。",
+                    "style": {"tone": "紧张", "pacing": "层层升级", "hooks": ["暗号"], "conflicts": ["追查"]},
+                    "plot_arcs": ["铜钱追查线", "许晚暗号线"],
+                    "logic_notes": ["暗号逐章推进"],
+                    "writing_lessons": ["分阶段兑现"],
+                }
+            if "剧情阶段卡" in user:
+                return {
+                    "title": "铜钱追查阶段",
+                    "summary": "林澈持续追查铜钱，后段暗号推动真相。",
+                    "major_events": ["追查铜钱"],
+                    "logic_chain": ["暗号推进"],
+                    "writing_lessons": ["阶段推进"],
+                }
+            if "章节拆书卡" in user:
+                return {
+                    "chapter_summary": "本章围绕铜钱和暗号推进。",
+                    "scene_sequence": [
+                        {
+                            "scene_num": 1,
+                            "goal": "追查铜钱真相",
+                            "conflict": "巡夜司阻拦",
+                            "outcome": "发现新暗号线索",
+                            "value_shift": "从迷茫→接近真相"
+                        }
+                    ],
+                    "causal_chain": [
+                        {
+                            "event": "发现铜钱发光",
+                            "cause": "暗号触发",
+                            "effect": "决定追查",
+                            "actors": ["林澈", "许晚"]
+                        }
+                    ],
+                    "character_arcs": [
+                        {
+                            "name": "林澈",
+                            "want": "找到铜钱秘密",
+                            "state_change": "从被动→主动调查",
+                            "actions": ["追查铜钱", "解读暗号"]
+                        }
+                    ],
+                    "hooks_payoffs": [
+                        {
+                            "type": "悬念",
+                            "content": "暗号指向何处",
+                            "status": "延后",
+                            "setup_location": "本章"
+                        }
+                    ],
+                    "chapter_function": {
+                        "role": "线索升级",  # 保留原测试意图：章节推进关键线索
+                        "tension_level": 7
+                    },
+                    "technique_patterns": [
+                        {
+                            "pattern": "悬念→行动→新悬念",
+                            "effectiveness": "保持阅读动力"
+                        }
+                    ],
+                    "diagnosis": {
+                        "chapter_strengths": ["线索层层推进"],
+                        "chapter_issues": [],
+                        "suggestions": []
+                    }
+                }
+            return {
+                "summary": "片段里林澈追查铜钱，许晚留下暗号。",
+                "events": ["追查铜钱", "发现暗号"],
+                "characters": [{"name": "林澈", "role": "主角", "motivation": "追查真相", "state": "行动中"}],
+                "facts": [{"type": "线索", "content": "暗号逐章出现", "evidence": "片段"}],
+                "clues": [{"content": "暗号来源未明", "payoff_hint": "后续回收"}],
+                "style": {"tone": "紧张", "pacing": "快", "hook": "暗号", "conflict": "追查"},
+            }
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(analyzer, "session_for_analysis", session_factory)
+    monkeypatch.setattr(analyzer, "MemoryIndex", DummyMemory)
+    monkeypatch.setattr(analyzer, "LLMClient", FakeLLM)
+
+    result = await analyzer.analyze_book(book_id, lambda value, message: None, mode="layered", depth="standard")
+
+    with Session(engine) as session:
+        book = session.get(SourceBook, book_id)
+        chunks = session.exec(select(Chunk).where(Chunk.book_id == book_id)).all()
+        old_facts = session.exec(select(Fact).where(Fact.book_id == book_id, Fact.content == "旧事实不应保留")).all()
+        profile = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id)).first()
+        first_chapter = session.exec(select(Chapter).where(Chapter.book_id == book_id, Chapter.chapter_index == 1)).one()
+
+    assert result["analysis_strategy"]["mode"] == "layered"
+    assert book.status == "analyzed"
+    assert "第36章" in book.summary
+    assert chunks
+    assert all(chunk.content != "旧chunk不应保留" for chunk in chunks)
+    assert not old_facts
+
+    # 验证新schema：章节应该包含scene_sequence、causal_chain等结构
+    # 同时保留原测试意图：关键线索推进不能丢
+    chapter_summary = first_chapter.summary or ""
+
+    # 检查是否有新结构（scene_sequence, causal_chain等字段会在summary中或单独字段）
+    # 或者至少保留了关键剧情进展（铜钱、暗号）
+    assert ("铜钱" in chapter_summary or "暗号" in chapter_summary), \
+        f"章节摘要应保留关键剧情进展，实际：{chapter_summary[:100]}"
+
+    # 验证profile包含新的analysis_strategy
+    raw = safe_json_loads(profile.raw_json, {})
+    assert raw["analysis_strategy"]["mode"] == "layered"
+    assert raw["arc_summaries"]
+
+    # 验证prompt中确实覆盖了后段章节
+    assert any("第36章" in prompt for prompt in FakeLLM.prompts if "全书拆书报告" in prompt)

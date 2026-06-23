@@ -1,0 +1,7 @@
+# 可选增强依赖（非必须）。安装后启用更高质量的 Leiden 人物势力社区检测，
+# 以及在此基础上的 LLM 阵营摘要。未安装时 app/graph_analysis.py 自动回退到
+# networkx 自带的贪心模块度算法，功能不受影响。
+#
+# 安装：pip install -r backend/requirements-optional.txt
+igraph==1.0.0
+leidenalg==0.12.0

@@ -1,0 +1,197 @@
+import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendSnapshot } from "./types";
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || response.statusText);
+  }
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  llmStatus: () => request<LlmStatus>("/api/llm/status"),
+  llmTest: () => request<LlmStatus>("/api/llm/test", { method: "POST" }),
+  presets: () => request<NovelPreset[]>("/api/presets"),
+  preset: (id: string) => request<NovelPreset>(`/api/presets/${id}`),
+  books: () => request<Book[]>("/api/books"),
+  book: (id: number) =>
+    request<{
+      book: Book;
+      chapters: Array<Record<string, unknown>>;
+      characters: Array<Record<string, unknown>>;
+      relations: Array<Record<string, unknown>>;
+      facts: Array<Record<string, unknown>>;
+      clues: Array<Record<string, unknown>>;
+      style_profiles: StyleProfile[];
+    }>(`/api/books/${id}`),
+  uploadBook: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<Book>("/api/books/upload", { method: "POST", body: form });
+  },
+  analyzeBook: (id: number, mode = "auto", depth = "standard") =>
+    request<Job>(`/api/books/${id}/analyze?mode=${mode}&depth=${depth}`, { method: "POST" }),
+  searchBook: (id: number, query: string, limit = 8) =>
+    request<BookSearchResult>(`/api/books/${id}/search?q=${encodeURIComponent(query)}&limit=${limit}`),
+  bookGraph: (id: number) => request<LogicGraph>(`/api/books/${id}/graph`),
+  bookGraphFactions: (id: number) => request<GraphFactions>(`/api/books/${id}/graph/factions`),
+  bookExportUrl: (id: number) => `/api/books/${id}/export`,
+  job: (id: string) => request<Job>(`/api/jobs/${id}`),
+  fetchTrends: (source = "qidian_newsign", url = "") =>
+    request<TrendSnapshot>("/api/trends/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, url: url || null })
+    }),
+  seedTrends: () => request<TrendSnapshot>("/api/trends/seed", { method: "POST" }),
+  trends: () => request<TrendSnapshot[]>("/api/trends"),
+  trend: (id: number) => request<TrendSnapshot>(`/api/trends/${id}`),
+  importTrendItems: (items: TrendItem[]) =>
+    request<TrendSnapshot>("/api/trends/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "manual", items })
+    }),
+  importTrendCsv: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<TrendSnapshot>("/api/trends/import-csv", { method: "POST", body: form });
+  },
+  createProject: (payload: Partial<Project>) =>
+    request<Project>("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  polishMaterial: (payload: {
+    material: string;
+    title_hint?: string;
+    genre?: string;
+    world_type?: string;
+    world_map?: string;
+    writing_style?: string;
+    preset_id?: string;
+    trend_snapshot_id?: number | null;
+    style_reference_book_id?: number | null;
+    target_words?: number;
+    chapter_count?: number;
+  }) =>
+    request<MaterialPolishResult>("/api/projects/material-polish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  createProjectFromMaterial: (payload: {
+    material: string;
+    title_hint?: string;
+    trend_snapshot_id?: number | null;
+    style_reference_book_id?: number | null;
+    preset_id?: string;
+    target_words?: number;
+  }) =>
+    request<Project>("/api/projects/from-material", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  projects: () => request<Project[]>("/api/projects"),
+  project: (id: number) =>
+    request<{
+      project: Project;
+      plans: ChapterPlan[];
+      drafts: Draft[];
+      reports: QualityReport[];
+      arcs: PlotArc[];
+      scenes: SceneCard[];
+      characters: Array<Record<string, unknown>>;
+      relations: Array<Record<string, unknown>>;
+    }>(`/api/projects/${id}`),
+  bible: (id: number, trendSnapshotId?: number, extra = "") =>
+    request<Project>(`/api/projects/${id}/bible`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trend_snapshot_id: trendSnapshotId ?? null, extra_requirements: extra })
+    }),
+  bibleWithPreset: (id: number, trendSnapshotId?: number, extra = "", presetId = "") =>
+    request<Project>(`/api/projects/${id}/bible`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trend_snapshot_id: trendSnapshotId ?? null, extra_requirements: extra, preset_id: presetId })
+    }),
+  chapterPlan: (id: number, chapterNo: number, userDirection = "") =>
+    request<ChapterPlan>(`/api/projects/${id}/chapter-plan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chapter_no: chapterNo, user_direction: userDirection })
+    }),
+  updateChapterPlan: (id: number, chapterNo: number, payload: Partial<ChapterPlan>) =>
+    request<ChapterPlan>(`/api/projects/${id}/chapter-plan/${chapterNo}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  draft: (id: number, chapterNo: number, rewrite = false, userDirection = "") =>
+    request<Draft>(`/api/projects/${id}/draft`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chapter_no: chapterNo, rewrite, user_direction: userDirection })
+    }),
+  updateDraft: (id: number, chapterNo: number, payload: Pick<Draft, "title" | "content" | "summary">) =>
+    request<Draft>(`/api/projects/${id}/draft/${chapterNo}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  continueWriting: (id: number, startChapter: number, count: number, userDirection = "") =>
+    request<Draft[]>(`/api/projects/${id}/continue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start_chapter: startChapter, count, user_direction: userDirection })
+    }),
+  continueWritingJob: (id: number, startChapter: number, count: number, userDirection = "") =>
+    request<Job>(`/api/projects/${id}/continue-job`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start_chapter: startChapter, count, user_direction: userDirection })
+    }),
+  autoWriteJob: (payload: {
+    project_id?: number | null;
+    material?: string;
+    title_hint?: string;
+    trend_snapshot_id?: number | null;
+    style_reference_book_id?: number | null;
+    preset_id?: string;
+    target_words?: number;
+    start_chapter?: number;
+    count?: number;
+    user_direction?: string;
+  }) =>
+    request<Job>("/api/projects/auto-write-job", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  memory: (id: number) => request<ProjectMemory>(`/api/projects/${id}/memory`),
+  searchProject: (id: number, query: string, limit = 10, beforeChapter?: number | null) =>
+    request<ProjectSearchResult>(
+      `/api/projects/${id}/search?q=${encodeURIComponent(query)}&limit=${limit}${beforeChapter ? `&before_chapter=${beforeChapter}` : ""}`
+    ),
+  structure: (id: number) => request<{ arcs: PlotArc[]; scenes: SceneCard[] }>(`/api/projects/${id}/structure`),
+  projectGraph: (id: number) => request<LogicGraph>(`/api/projects/${id}/graph`),
+  projectGraphFactions: (id: number) => request<GraphFactions>(`/api/projects/${id}/graph/factions`),
+  market: (id: number, trendSnapshotId?: number | null) =>
+    request<MarketReference>(`/api/projects/${id}/market${trendSnapshotId ? `?trend_snapshot_id=${trendSnapshotId}` : ""}`),
+  board: (id: number) => request<ProjectBoard>(`/api/projects/${id}/board`),
+  characterTasks: (id: number) => request<CharacterTaskBoard>(`/api/projects/${id}/character-tasks`),
+  context: (id: number, chapterNo: number, userDirection = "") =>
+    request<ChapterContext>(`/api/projects/${id}/context/${chapterNo}?user_direction=${encodeURIComponent(userDirection)}`),
+  exportUrl: (id: number) => `/api/projects/${id}/export`,
+  quality: (id: number, chapterNo: number) =>
+    request<QualityReport>(`/api/projects/${id}/quality/${chapterNo}`, { method: "POST" }),
+  audit: (id: number) => request<Record<string, unknown>>(`/api/projects/${id}/audit`),
+  deleteChapter: (id: number, chapterNo: number) =>
+    request<Record<string, number>>(`/api/projects/${id}/chapters/${chapterNo}`, { method: "DELETE" }),
+  deleteProject: (id: number) =>
+    request<Record<string, number>>(`/api/projects/${id}`, { method: "DELETE" })
+};

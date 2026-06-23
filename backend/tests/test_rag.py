@@ -1,0 +1,59 @@
+import pytest
+from sqlmodel import Session, SQLModel, create_engine
+
+from backend.app.models import Character, ChapterPlan, Clue, Draft, Fact, Relation, WritingProject
+from backend.app.rag import MemoryIndex, search_project_memory
+from backend.app.writer import chapter_context_package
+
+
+def test_search_project_memory_finds_project_ledgers_and_latest_draft():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="旧街铜钱", genre="都市奇幻", protagonist="林澈", bible="圣经", outline="大纲")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(ChapterPlan(project_id=project.id, chapter_no=1, title="雨夜", brief="林澈拿到铜钱"))
+        session.add(Draft(project_id=project.id, chapter_no=1, title="雨夜", content="林澈在旧街捡到铜钱，许晚留下暗号。", summary="铜钱与暗号出现", version=1))
+        session.add(Draft(project_id=project.id, chapter_no=1, title="雨夜修订", content="林澈在旧街捡到发光铜钱，许晚留下暗号。", summary="发光铜钱与暗号出现", version=2))
+        session.add(Fact(project_id=project.id, chapter_no=1, fact_type="道具", content="铜钱会在旧街入口发光"))
+        session.add(Clue(project_id=project.id, introduced_chapter=1, content="许晚留下暗号", payoff_hint="指向地宫入口"))
+        session.add(Character(project_id=project.id, name="林澈", role="主角", state="持有铜钱"))
+        session.add(Relation(project_id=project.id, source_name="林澈", target_name="许晚", relation_type="盟友"))
+        session.commit()
+
+        hits = search_project_memory(session, project.id, "铜钱 暗号 许晚", limit=8)
+
+    assert hits
+    assert any(hit["kind"] == "draft" and "雨夜修订" in hit["content"] for hit in hits)
+    assert not any(hit["kind"] == "draft" and "雨夜》正文记忆" in hit["content"] for hit in hits)
+    assert any(hit["kind"] == "fact" and "铜钱会在旧街入口发光" in hit["content"] for hit in hits)
+    assert any(hit["kind"] == "clue" and "地宫入口" in hit["content"] for hit in hits)
+    assert hits == sorted(hits, key=lambda item: item["score"], reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_memory_index_project_search_and_context_respect_before_chapter():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="上下文记忆", genre="都市奇幻", protagonist="林澈", bible="圣经", outline="大纲")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(ChapterPlan(project_id=project.id, chapter_no=3, title="旧街入口", brief="铜钱指向地宫"))
+        session.add(Fact(project_id=project.id, chapter_no=1, fact_type="道具", content="铜钱会发光"))
+        session.add(Fact(project_id=project.id, chapter_no=4, fact_type="未来", content="未来章才出现的钥匙"))
+        session.add(Draft(project_id=project.id, chapter_no=2, title="暗号", content="许晚留下暗号，暗号指向地宫。", summary="暗号指向地宫"))
+        session.add(Draft(project_id=project.id, chapter_no=5, title="未来", content="未来章才出现的钥匙打开石门。", summary="未来钥匙"))
+        session.commit()
+
+        direct_hits = await MemoryIndex().search(session, "铜钱 地宫 钥匙", project_id=project.id, limit=10)
+        package = await chapter_context_package(session, project.id, 3, "让铜钱和地宫线索回到主线")
+
+    assert any(hit["kind"] == "fact" and "铜钱会发光" in hit["content"] for hit in direct_hits)
+    assert any(hit["kind"] == "fact" and "未来章才出现的钥匙" in hit["content"] for hit in direct_hits)
+    assert package["project_hits"]
+    assert any("铜钱会发光" in hit["content"] or "暗号指向地宫" in hit["content"] for hit in package["project_hits"])
+    assert not any("未来章才出现的钥匙" in hit["content"] for hit in package["project_hits"])

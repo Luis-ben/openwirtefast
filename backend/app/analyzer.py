@@ -1,0 +1,1547 @@
+import asyncio
+import re
+from collections import Counter
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from sqlmodel import Session, select
+
+from .analyzer_helpers import (
+    chunk_text_smart,
+    compute_text_hash,
+    deduplicate_extractions,
+    detect_model_context_window,
+    extract_code_level_stats,
+    extract_heuristic_hints,
+    merge_style_samples,
+)
+from .book_parser import chunk_text
+from .config import get_settings
+from .llm import LLMClient
+from .models import Chapter, Character, Chunk, Clue, Fact, Relation, SourceBook, StyleProfile, now_utc
+from .rag import MemoryIndex
+from .utils import count_cjk_words, json_dumps, to_int, top_keywords
+
+
+SYSTEM_ANALYST = """你是顶级网文拆书分析师，专注Story Grid场景分析和可学习技法提取。
+
+核心任务：
+1. 场景分析（Scene Analysis）：每个场景必须有Goal目标-Conflict冲突-Outcome结果
+2. 因果链（Cause-Effect）：每个事件标注原因和结果，形成因果链条
+3. 人物弧光（Character Arc）：追踪人物状态变化，具体互动行为
+4. 钩子爽点（Hook & Payoff）：标注悬念、反转、爽点、情绪奖励
+5. 可学技法（Learnable Techniques）：提取可复用的写作模式
+6. 诊断建议（Diagnosis）：指出问题和可学习点
+
+输出要求：
+- 具体行为：不用"关联/相关"等模糊词，要有谁-对谁-做什么-为什么-结果
+- 原文证据：关键判断必须引用原文片段
+- 可执行模板：技法要能直接套用到下次写作
+- JSON格式输出"""
+
+
+@dataclass
+class AnalysisPlan:
+    mode: str
+    depth: str
+    reason: str
+    total_chars: int
+    chapter_count: int
+    chunk_chars: int
+    chunk_overlap: int
+    arc_chapters: int
+    parallel_chunks: int
+    long_context_chars: int
+
+
+def build_analysis_plan(
+    chapters: List[Chapter],
+    mode: Optional[str] = None,
+    depth: Optional[str] = None,
+    llm: Optional[LLMClient] = None,
+) -> AnalysisPlan:
+    """
+    智能拆书策略（方案C混合架构）
+    - 根据模型上下文窗口动态调整
+    - 支持几百万字超大文本
+    """
+    settings = get_settings()
+    requested_mode = _normalize_choice(mode or settings.book_analysis_mode, {"auto", "long_context", "layered"}, "auto")
+    requested_depth = _normalize_choice(depth or settings.book_analysis_depth, {"fast", "standard", "deep"}, "standard")
+    total_chars = sum(len(chapter.content or "") for chapter in chapters)
+    chapter_count = len(chapters)
+    longest_chapter = max((len(chapter.content or "") for chapter in chapters), default=0)
+
+    # 【方案C增强】检测模型上下文窗口
+    if llm:
+        model_context_size = detect_model_context_window(llm)
+    else:
+        model_context_size = max(8000, settings.book_analysis_long_context_chars)
+
+    # 决策逻辑
+    if requested_mode == "auto":
+        if model_context_size >= 100000:  # 长上下文模型
+            if total_chars <= model_context_size * 0.6:
+                resolved_mode = "long_context"
+                chunk_chars = max(12000, model_context_size // 10)
+                reason = f"长上下文模型（{model_context_size // 1000}K），大块处理"
+            else:
+                resolved_mode = "layered"
+                chunk_chars = 4800
+                reason = f"超大文本（{total_chars // 10000}万字），分层递归"
+        elif model_context_size >= 30000:  # 中等上下文
+            resolved_mode = "layered"
+            chunk_chars = 3600
+            reason = f"标准分层拆书（模型{model_context_size // 1000}K上下文）"
+        else:  # 小上下文模型
+            resolved_mode = "layered"
+            chunk_chars = 2400
+            reason = f"小上下文模型（{model_context_size // 1000}K），细分块处理"
+    else:
+        resolved_mode = requested_mode
+        chunk_chars = settings.book_analysis_chunk_chars
+        reason = "使用用户指定的拆书模式。"
+
+    # 深度调整
+    if requested_depth == "fast":
+        chunk_chars = min(chunk_chars, max(3600, settings.book_analysis_chunk_chars))
+        chunk_overlap = 120
+        arc_chapters = max(20, settings.book_analysis_arc_chapters)
+        parallel_chunks = 4
+    elif requested_depth == "deep":
+        chunk_chars = max(2400, min(chunk_chars, settings.book_analysis_chunk_chars))
+        chunk_overlap = 300
+        arc_chapters = min(8, settings.book_analysis_arc_chapters)
+        parallel_chunks = 2
+    else:  # standard
+        chunk_overlap = 200
+        arc_chapters = settings.book_analysis_arc_chapters
+        parallel_chunks = max(2, settings.book_analysis_parallel_chunks)
+
+    return AnalysisPlan(
+        mode=resolved_mode,
+        depth=requested_depth,
+        reason=reason,
+        total_chars=total_chars,
+        chapter_count=chapter_count,
+        chunk_chars=max(1200, chunk_chars),
+        chunk_overlap=chunk_overlap,
+        arc_chapters=max(2, arc_chapters),
+        parallel_chunks=parallel_chunks,
+        long_context_chars=model_context_size,
+    )
+
+
+async def analyze_book(
+    book_id: int,
+    progress_cb,
+    mode: Optional[str] = None,
+    depth: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    方案C混合拆书引擎
+    - Layer 1: 代码预处理（统计、切分、启发式）
+    - Layer 2: AI理解层（chunk -> chapter -> arc -> book）
+    - Layer 3: RAG持久化（SQL + 向量库）
+    """
+    llm = LLMClient()
+    memory = MemoryIndex(llm)
+
+    with session_for_analysis() as session:
+        book = session.get(SourceBook, book_id)
+        if not book:
+            raise ValueError("Book not found.")
+
+        chapters = session.exec(
+            select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.chapter_index)
+        ).all()
+
+        # ═══════════════════════════════════════════════
+        # Layer 1: 代码预处理层
+        # ═══════════════════════════════════════════════
+        progress_cb(2, "分析文本结构...")
+
+        # 1.1 智能策略决策
+        plan = build_analysis_plan(chapters, mode=mode, depth=depth, llm=llm)
+        progress_cb(5, f"策略：{plan.mode} / {plan.depth} - {plan.reason}")
+
+        # 1.2 代码级统计（无AI调用）
+        code_stats = extract_code_level_stats(chapters)
+        progress_cb(8, f"已分析 {code_stats['total_words']} 字，{code_stats['chapter_count']} 章")
+
+        # 1.3 清理旧数据
+        reset_book_analysis(session, book_id)
+        await memory.delete_book(book_id)
+
+        # ═══════════════════════════════════════════════
+        # Layer 2: AI理解层
+        # ═══════════════════════════════════════════════
+        chapter_cards: List[Dict[str, Any]] = []
+        style_samples: List[Dict[str, Any]] = []
+        all_chunks: List[Chunk] = []
+        total = max(1, len(chapters))
+
+        progress_cb(10, "开始AI分层拆书...")
+
+        # 2.1 Chunk级并行分析
+        for idx, chapter in enumerate(chapters):
+            chapter_content = chapter.content or ""
+
+            # 代码切分（智能边界）
+            chunks = chunk_text_smart(
+                chapter_content,
+                max_chars=plan.chunk_chars,
+                overlap=plan.chunk_overlap,
+                prefer_sentence_boundary=True
+            )
+
+            # 代码启发式提示
+            heuristic_hints = extract_heuristic_hints(chapter_content, limit=30)
+
+            # AI并行分析
+            chunk_results = await analyze_chapter_chunks_v2(
+                llm=llm,
+                chapter=chapter,
+                chunks=chunks,
+                plan=plan,
+                heuristic_hints=heuristic_hints
+            )
+
+            # 代码去重
+            dedup_info = deduplicate_extractions(chunk_results)
+
+            # 持久化chunks
+            for chunk_idx, (content, data) in enumerate(zip(chunks, chunk_results)):
+                style_samples.append(data.get("style", {}))
+                persist_extractions(
+                    session,
+                    book_id=book_id,
+                    project_id=None,
+                    chapter_no=chapter.chapter_index,
+                    data=data
+                )
+                chunk_model = Chunk(
+                    book_id=book_id,
+                    chapter_id=chapter.id,
+                    chunk_index=len(all_chunks) + 1,
+                    content=content,
+                    summary=str(data.get("summary", "")),
+                )
+                session.add(chunk_model)
+                all_chunks.append(chunk_model)
+
+            session.commit()
+
+            # 2.2 Chapter级聚合
+            chapter_card = await reduce_chapter_card_v2(
+                llm=llm,
+                chapter=chapter,
+                chunk_results=chunk_results,
+                dedup_info=dedup_info,
+                plan=plan
+            )
+
+            style_samples.append(chapter_card.get("style", {}))
+            chapter.summary = format_chapter_card(chapter, chapter_card)
+            chapter.word_count = count_cjk_words(chapter_content)
+            session.add(chapter)
+            session.commit()
+
+            chapter_cards.append({
+                "chapter_index": chapter.chapter_index,
+                "title": chapter.title,
+                "word_count": chapter.word_count,
+                "summary": chapter.summary,
+                "card": chapter_card,
+            })
+
+            progress_pct = min(75, 10 + int((idx + 1) / total * 65))
+            progress_cb(progress_pct, f"已完成 {idx + 1}/{total} 章 ({chapter.word_count}字)")
+
+        # ═══════════════════════════════════════════════
+        # Layer 3: 数据持久化 + RAG索引
+        # ═══════════════════════════════════════════════
+        progress_cb(78, "构建向量索引...")
+        await memory.add_chunks(session, all_chunks)
+        prune_book_extractions(session, book_id)
+
+        # 2.3 Arc级递归总结
+        progress_cb(82, "合成阶段剧情卡...")
+        first_level_arcs, final_arcs = await synthesize_arc_hierarchy(llm, chapter_cards, plan)
+
+        # 2.4 Book级报告生成
+        progress_cb(90, "生成全书总结...")
+        book_prompt = build_book_report_prompt_v2(
+            book.title,
+            chapter_cards,
+            final_arcs,
+            code_stats,
+            plan
+        )
+        report = await llm.chat_json(
+            SYSTEM_ANALYST,
+            book_prompt,
+            fallback=heuristic_book_report(chapter_cards, first_level_arcs, style_samples, plan),
+            temperature=0.2,
+        )
+
+        # 合并文风样本
+        merged_style = merge_style_samples(style_samples)
+        report_style = report.get("style", {}) if isinstance(report.get("style"), dict) else {}
+        report_style.update(merged_style)
+
+        # 保存结果
+        book.summary = str(report.get("summary", ""))
+        style_payload = report_style
+        style_payload.update({
+            "analysis_strategy": asdict(plan),
+            "code_stats": code_stats,
+            "plot_arcs": report.get("plot_arcs", []),
+            "logic_notes": report.get("logic_notes", []),
+            "writing_lessons": report.get("writing_lessons", []),
+            "arc_summaries": first_level_arcs,
+            "final_arc_summaries": final_arcs,
+        })
+
+        book.style_profile_json = json_dumps(style_payload)
+        book.status = "analyzed"
+        book.chapter_count = len(chapters)
+        book.word_count = sum(ch.word_count for ch in chapters)
+        book.updated_at = now_utc()
+        session.add(book)
+        upsert_style_profile(session, book_id, style_payload, report.get("writing_lessons", []))
+        session.commit()
+
+        progress_cb(100, f"拆书完成！共 {book.word_count} 字")
+
+        return {
+            "book_id": book.id,
+            "summary": book.summary,
+            "style_profile": style_payload,
+            "code_stats": code_stats,
+            "analysis_strategy": asdict(plan),
+        }
+
+
+async def analyze_chapter_chunks_v2(
+    llm: LLMClient,
+    chapter: Chapter,
+    chunks: List[str],
+    plan: AnalysisPlan,
+    heuristic_hints: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """
+    Chunk级AI分析（方案C：注入代码启发式提示）
+    """
+    semaphore = asyncio.Semaphore(plan.parallel_chunks)
+
+    async def run_one(chunk_index: int, content: str) -> Dict[str, Any]:
+        async with semaphore:
+            prompt = build_chunk_prompt_v2(
+                chapter,
+                chunk_index,
+                len(chunks),
+                content,
+                heuristic_hints
+            )
+            try:
+                return await llm.chat_json(
+                    SYSTEM_ANALYST,
+                    prompt,
+                    fallback=heuristic_chunk_analysis(content),
+                    temperature=0.2,
+                )
+            except Exception:
+                return heuristic_chunk_analysis(content)
+
+    tasks = [run_one(index + 1, chunk) for index, chunk in enumerate(chunks)]
+    return list(await asyncio.gather(*tasks))
+
+
+def build_chunk_prompt_v2(
+    chapter: Chapter,
+    chunk_index: int,
+    chunk_count: int,
+    content: str,
+    heuristic_hints: Dict[str, Any]
+) -> str:
+    """
+    增强的chunk分析prompt：注入代码启发式候选
+    """
+    char_hints = heuristic_hints.get("character_hints", [])[:10]
+    keyword_hints = heuristic_hints.get("keyword_hints", [])[:15]
+
+    hints_section = ""
+    if char_hints or keyword_hints:
+        hints_section = f"""
+代码已识别候选信息（供参考，需AI精炼）：
+- 人物候选：{', '.join(char_hints) if char_hints else '无'}
+- 关键词：{', '.join(keyword_hints) if keyword_hints else '无'}
+"""
+
+    return f"""分析以下小说片段，按Story Grid方法提取场景结构和可学技法。
+
+【分析要求】
+1. 场景结构：Goal目标-Conflict冲突-Outcome结果（每个场景必有）
+2. 因果链：标注cause原因→effect结果，不用"关联"等模糊词
+3. 人物行动：谁-对谁-做什么-为什么-结果-证据（具体行为）
+4. 钩子爽点：标注类型（悬念/反转/爽点/情绪奖励/伏笔）
+5. 可学技法：提取可复用的写作模式（带实例）
+{hints_section}
+【输出格式】
+{{
+  "summary": "场景摘要（60-120字）：目标→冲突→结果",
+
+  "scene_analysis": {{
+    "unit_type": "scene或sequel（scene=目标驱动推进单元Goal-Conflict-Outcome；sequel=情绪缓冲单元Reaction反应-Dilemma两难-Decision决定。网文爽点回味多为sequel）",
+    "goal": "主角/场景目标（想要什么）",
+    "conflict": "阻碍/对抗力量（谁/什么阻止）",
+    "outcome": "结果（成功/失败/意外转折）",
+    "reaction": "（sequel单元）情绪反应：角色对上一场景结果的感受",
+    "dilemma": "（sequel单元）面临的两难选择",
+    "decision": "（sequel单元）做出的决定，引出下一个scene目标",
+    "turning_point": "转折点（如果有）",
+    "value_shift": "价值变化（从X状态→Y状态，如：安全→危险/无知→知情）"
+  }},
+
+  "causal_chain": [
+    {{
+      "sequence": 1,
+      "cause": "触发原因（前置事件）",
+      "actor": "行动者",
+      "action": "具体行为",
+      "target": "作用对象",
+      "reason": "动机",
+      "effect": "直接结果",
+      "consequence": "后续影响",
+      "evidence": "原文证据（简短引用）"
+    }}
+  ],
+
+  "characters": [
+    {{
+      "name": "人物名",
+      "goal_in_scene": "本场景目标",
+      "actions": ["具体行为1", "具体行为2"],
+      "state_before": "场景前状态",
+      "state_after": "场景后状态",
+      "arc_progress": "人物弧光进展"
+    }}
+  ],
+
+  "interactions": [
+    {{
+      "actor": "人物A",
+      "action": "对B做的具体行为",
+      "target": "人物B",
+      "response": "B的反应",
+      "relationship_change": "关系变化（从X→Y）",
+      "evidence": "原文证据"
+    }}
+  ],
+
+  "hooks_payoffs": [
+    {{
+      "type": "悬念/反转/爽点/情绪奖励/伏笔",
+      "content": "具体内容",
+      "setup_method": "如何设置",
+      "payoff_timing": "回收时机（立即/延后/未回收）",
+      "reader_impact": "读者情绪影响"
+    }}
+  ],
+
+  "technique_templates": [
+    {{
+      "name": "技法名称",
+      "pattern": "可复用模式（如：困境→尝试→失败→反思→新尝试）",
+      "example_from_text": "本文实例",
+      "how_to_replicate": "下次怎么套用",
+      "when_to_use": "适用场景"
+    }}
+  ],
+
+  "writing_craft": {{
+    "opening": "开场手法（如何切入）",
+    "pacing": "节奏控制（快慢变化）",
+    "dialogue": "对话特点（功能/风格）",
+    "description": "描写手法（感官/细节）",
+    "sentence_rhythm": "句式节奏（长短/停顿）"
+  }},
+
+  "diagnosis": {{
+    "strengths": ["本段优点（可学习）"],
+    "issues": ["本段问题（可改进）"],
+    "learnings": ["关键学习点"],
+    "next_time": ["下次写作可套用的具体做法"]
+  }}
+}}
+
+章节：第{chapter.chapter_index}章《{chapter.title}》
+片段：{chunk_index}/{chunk_count}
+
+【原文】
+{content}"""
+
+
+async def reduce_chapter_card_v2(
+    llm: LLMClient,
+    chapter: Chapter,
+    chunk_results: List[Dict[str, Any]],
+    dedup_info: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    """
+    章节级聚合（方案C：使用代码去重信息）
+    """
+    chunk_payload = _compact_json(
+        [
+            {
+                "index": index + 1,
+                "summary": item.get("summary", ""),
+                "events": item.get("events", []),
+                "characters": item.get("characters", []),
+                "facts": item.get("facts", []),
+                "clues": item.get("clues", []),
+                "style": item.get("style", {}),
+            }
+            for index, item in enumerate(chunk_results)
+        ],
+        max_chars=18000 if plan.depth == "deep" else 12000,
+    )
+
+    dedup_summary = f"""
+去重统计：{dedup_info.get('unique_character_count', 0)} 个独立人物，{dedup_info.get('unique_fact_count', 0)} 条事实，{dedup_info.get('unique_relation_count', 0)} 对关系。
+请基于此进行智能合并，避免重复。
+"""
+
+    prompt = f"""合并同章节的片段分析，输出章节级拆书卡。
+
+【合并要求】
+1. 场景序列：按时间顺序整理Goal→Conflict→Outcome
+2. 因果链：连接各片段的cause-effect，形成完整链条
+3. 人物弧光：追踪人物状态变化（开始→过程→结束）
+4. 钩子回收：标注哪些钩子已回收、哪些延后
+5. 章节功能：本章在全书的作用（开局/推进/转折/爽点/铺垫）
+{dedup_summary}
+
+【输出格式】
+{{
+  "chapter_summary": "本章剧情（100-200字）：Goal→Conflict→Outcome",
+
+  "scene_sequence": [
+    {{
+      "scene_num": 1,
+      "unit_type": "Scene或Sequel（Scene=目标-冲突-结果的推进单元；Sequel=反应-斟酌-决定的缓冲/爽点回味单元）",
+      "location": "场景地点",
+      "goal": "场景目标（Scene）/ 面临的两难（Sequel的dilemma）",
+      "conflict": "冲突（Scene）/ 情绪反应（Sequel的reaction）",
+      "outcome": "结果（Scene）/ 做出的决定（Sequel的decision）",
+      "pov_character": "POV人物",
+      "value_shift": "价值变化"
+    }}
+  ],
+
+  "causal_chain": [
+    {{
+      "event": "事件",
+      "cause": "原因（可追溯到上一事件）",
+      "effect": "结果（引发下一事件）",
+      "actors": ["相关人物"],
+      "evidence": "原文证据"
+    }}
+  ],
+
+  "character_arcs": [
+    {{
+      "name": "人物",
+      "want": "本章想要什么",
+      "need": "真正需要什么（如果不同）",
+      "actions": ["关键行动"],
+      "state_change": "状态变化（从X→Y）",
+      "arc_phase": "处于弧光哪个阶段"
+    }}
+  ],
+
+  "relationships": [
+    {{
+      "between": ["人物A", "人物B"],
+      "before": "本章前关系",
+      "after": "本章后关系",
+      "key_interactions": ["关键互动"],
+      "conflict_or_bond": "冲突/联结点"
+    }}
+  ],
+
+  "hooks_payoffs": [
+    {{
+      "type": "类型",
+      "content": "内容",
+      "status": "已回收/延后/新设置",
+      "setup_location": "设置位置",
+      "payoff_location": "回收位置（如果已回收）"
+    }}
+  ],
+
+  "chapter_function": {{
+    "role": "开局/推进/转折/爽点/铺垫/收尾",
+    "story_level": "大故事/中故事/小故事",
+    "tension_level": "张力等级（1-10）",
+    "reader_emotion": "读者情绪（期待/紧张/满足/悬念）"
+  }},
+
+  "technique_patterns": [
+    {{
+      "pattern": "本章使用的写作模式",
+      "effectiveness": "效果如何",
+      "replicable": "是否可复用"
+    }}
+  ],
+
+  "diagnosis": {{
+    "chapter_strengths": ["本章优点"],
+    "chapter_issues": ["本章问题"],
+    "pacing_notes": "节奏评价",
+    "suggestions": ["改进建议"]
+  }}
+}}
+
+【片段分析数据】
+{chunk_payload}"""
+
+    return await llm.chat_json(
+        SYSTEM_ANALYST,
+        prompt,
+        fallback=heuristic_chapter_card(chapter, chunk_results),
+        temperature=0.2,
+    )
+
+
+def build_book_report_prompt_v2(
+    title: str,
+    chapter_cards: List[Dict[str, Any]],
+    arc_cards: List[Dict[str, Any]],
+    code_stats: Dict[str, Any],
+    plan: AnalysisPlan,
+) -> str:
+    """
+    全书报告prompt（方案C：注入代码统计）
+    """
+    arc_payload = _compact_json(arc_cards, max_chars=28000)
+    chapter_lines = [
+        f"第{item['chapter_index']}章《{item['title']}》：{_first_line(str(item.get('summary', '')))}"
+        for item in chapter_cards
+    ]
+    chapter_catalog = balanced_excerpt(chapter_lines, max_chars=14000)
+
+    stats_section = f"""
+代码层统计：
+- 总字数：{code_stats.get('total_words', 0)}
+- 章节数：{code_stats.get('chapter_count', 0)}
+- 平均章长：{code_stats.get('avg_chapter_words', 0)} 字
+- 平均句长：{code_stats.get('avg_sentence_length', 0)} 字
+- 对话密度：{code_stats.get('dialogue_density', 0)}
+- 对话占比：{code_stats.get('estimated_dialogue_ratio', 0) * 100:.1f}%
+"""
+
+    return f"""请基于分层拆书结果生成全书拆书报告，输出 JSON。
+分析模式：{plan.mode} / {plan.depth}
+
+{stats_section}
+
+要求：
+1. 先按阶段理解全书，再总结主线结构，不要只看前半部。
+2. 明确人物弧、主线/副线、伏笔闭环、因果逻辑和文风策略。
+3. 输出的是原创写作参考，不要仿写原书表达。
+
+输出格式：
+{{
+  "summary": "全书总结，覆盖开端、中段、后段和结局/最新进展",
+  "style": {{
+    "tone": "整体语气",
+    "pacing": "节奏",
+    "sentence": "句式",
+    "dialogue_ratio": "对话比例",
+    "description_ratio": "描写比例",
+    "hooks": ["常用钩子"],
+    "conflicts": ["冲突类型"],
+    "reader_rewards": ["爽点/期待感"]
+  }},
+  "plot_arcs": ["主要剧情线和阶段结构"],
+  "logic_notes": ["因果、时间线、设定约束、伏笔回收方式"],
+  "writing_lessons": ["可学习的高层写作方法"]
+}}
+
+书名：{title}
+
+阶段拆书卡：
+{arc_payload}
+
+章节目录摘要（长书会保留首尾和等距章节，阶段卡覆盖全书）：
+{chapter_catalog}"""
+
+
+def format_chapter_card(chapter: Chapter, card: Dict[str, Any]) -> str:
+    lines = [
+        f"第{chapter.chapter_index}章《{chapter.title}》",
+        f"摘要：{card.get('summary', '')}",
+        f"结构功能：{card.get('chapter_role', '')}",
+    ]
+    for label, key in [
+        ("节拍", "beat_sequence"),
+        ("人物推进", "character_moves"),
+        ("因果逻辑", "logic_chain"),
+        ("开放伏笔", "open_clues"),
+        ("兑现", "payoffs"),
+    ]:
+        values = _as_text_list(card.get(key, []), limit=6)
+        if values:
+            lines.append(f"{label}：" + "；".join(values))
+    return "\n".join([line for line in lines if line and not line.endswith("：")])[:5000]
+
+
+async def synthesize_arc_hierarchy(
+    llm: LLMClient,
+    chapter_cards: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    first_level = await synthesize_arc_cards(llm, chapter_cards, plan, level=1)
+    final_level = first_level
+    level = 2
+    while len(_compact_json(final_level, max_chars=100000)) > 26000 and len(final_level) > 1:
+        final_level = await synthesize_arc_cards(llm, final_level, plan, level=level)
+        level += 1
+    return first_level, final_level
+
+
+async def synthesize_arc_cards(
+    llm: LLMClient,
+    items: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+    level: int,
+) -> List[Dict[str, Any]]:
+    if not items:
+        return []
+    group_size = plan.arc_chapters if level == 1 else max(4, plan.arc_chapters // 2)
+    groups = [items[index : index + group_size] for index in range(0, len(items), group_size)]
+    cards: List[Dict[str, Any]] = []
+    for group_index, group in enumerate(groups, start=1):
+        start = _item_chapter_start(group[0])
+        end = _item_chapter_end(group[-1])
+        payload = _compact_json(group, max_chars=22000 if plan.depth == "deep" else 16000)
+        prompt = f"""请把连续章节/阶段卡合并成更高一层的剧情阶段卡，输出 JSON。
+要求：
+1. 覆盖第 {start}-{end} 章，不遗漏后段。
+2. 提炼主线目标、因果推进、人物弧、伏笔投放与回收。
+3. 写出可学习的结构方法，不模仿原文措辞。
+
+输出格式：
+{{
+  "title": "阶段标题",
+  "chapter_start": {start},
+  "chapter_end": {end},
+  "summary": "阶段摘要，180-320字",
+  "major_events": ["关键事件"],
+  "character_arcs": ["人物弧线"],
+  "logic_chain": ["因果/时间线"],
+  "open_clues": ["仍未回收的伏笔"],
+  "payoffs": ["已兑现内容"],
+  "style_notes": ["阶段文风和节奏特征"],
+  "writing_lessons": ["可学习写法"]
+}}
+
+第 {group_index}/{len(groups)} 个阶段，来源：
+{payload}"""
+        card = await llm.chat_json(
+            SYSTEM_ANALYST,
+            prompt,
+            fallback=heuristic_arc_card(group, start, end, level),
+            temperature=0.2,
+        )
+        card["chapter_start"] = to_int(card.get("chapter_start"), start)
+        card["chapter_end"] = to_int(card.get("chapter_end"), end)
+        card["level"] = level
+        cards.append(card)
+    return cards
+
+
+def build_book_report_prompt(
+    title: str,
+    chapter_cards: List[Dict[str, Any]],
+    arc_cards: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> str:
+    """
+    旧版prompt（兼容保留）
+    """
+    return build_book_report_prompt_v2(
+        title,
+        chapter_cards,
+        arc_cards,
+        code_stats={},
+        plan=plan
+    )
+
+
+def balanced_excerpt(lines: List[str], max_chars: int) -> str:
+    cleaned = [_trim(line, 420) for line in lines if line.strip()]
+    full = "\n".join(cleaned)
+    if len(full) <= max_chars:
+        return full
+    if not cleaned:
+        return ""
+
+    selected: List[Tuple[int, str]] = []
+    selected_indexes = set()
+
+    def add(index: int) -> None:
+        if 0 <= index < len(cleaned) and index not in selected_indexes:
+            selected_indexes.add(index)
+            selected.append((index, cleaned[index]))
+
+    for index in range(min(3, len(cleaned))):
+        add(index)
+    for index in range(max(0, len(cleaned) - 3), len(cleaned)):
+        add(index)
+
+    cursor = 0
+    while True:
+        current = "\n".join(line for _, line in sorted(selected))
+        if len(current) >= max_chars * 0.85 or len(selected_indexes) >= len(cleaned):
+            break
+        ratio = (cursor + 1) / (max(1, len(cleaned) // 8) + 1)
+        add(round(ratio * (len(cleaned) - 1)))
+        cursor += 1
+        if cursor > len(cleaned):
+            break
+
+    result = "\n".join(line for _, line in sorted(selected))
+    if len(result) > max_chars:
+        result = result[: max_chars - 40].rstrip() + "\n[章节目录已均衡压缩]"
+    return result
+
+
+def heuristic_chunk_analysis(content: str) -> Dict[str, Any]:
+    """
+    代码级fallback：chunk分析失败时的启发式输出
+    """
+    keywords = meaningful_keywords([content], limit=8)
+    characters = extract_character_mentions(content)
+    name_hint = "、".join(item["name"] for item in characters[:3])
+
+    return {
+        "summary": f"本片段围绕 {name_hint or ', '.join(keywords[:4]) or '主要人物行动'} 展开",
+        "scene_analysis": {
+            "goal": "未知（AI分析失败）",
+            "conflict": "未知",
+            "outcome": "未知"
+        },
+        "causal_chain": [],
+        "characters": characters[:5],
+        "interactions": [],
+        "hooks_payoffs": [],
+        "technique_templates": [],
+        "writing_craft": {
+            "opening": "待分析",
+            "pacing": "待分析",
+            "dialogue": "待分析",
+            "description": "待分析"
+        },
+        "diagnosis": {
+            "strengths": [],
+            "issues": ["AI分析失败，使用代码启发式fallback"],
+            "learnings": [],
+            "next_time": []
+        }
+    }
+
+
+def heuristic_chapter_card(chapter: Chapter, chunk_results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    代码级fallback：章节聚合失败时的启发式输出
+    """
+    summaries = [str(item.get("summary", "")) for item in chunk_results]
+    combined_summary = "；".join([s for s in summaries if s])[:200] or f"第{chapter.chapter_index}章"
+
+    return {
+        "chapter_summary": combined_summary,
+        "scene_sequence": [],
+        "causal_chain": [],
+        "character_arcs": [],
+        "relationships": [],
+        "hooks_payoffs": [],
+        "chapter_function": {
+            "role": "推进",
+            "story_level": "待分析",
+            "tension_level": 5
+        },
+        "technique_patterns": [],
+        "diagnosis": {
+            "chapter_strengths": [],
+            "chapter_issues": ["AI分析失败，使用代码启发式fallback"],
+            "pacing_notes": "待分析",
+            "suggestions": []
+        }
+    }
+
+
+def heuristic_arc_card(group: List[Dict[str, Any]], start: int, end: int, level: int) -> Dict[str, Any]:
+    cards = [item.get("card", item) if isinstance(item, dict) else {} for item in group]
+    texts = [str(item.get("summary", "")) for item in group] + [str(card.get("summary", "")) for card in cards]
+    keywords = meaningful_keywords(texts, limit=12)
+    character_arcs = _character_lines(_flatten(card.get("character_moves", []) for card in cards), limit=8)
+    open_clues = _as_text_list(_flatten(card.get("open_clues", []) for card in cards), limit=8)
+    logic_chain = _as_text_list(_flatten(card.get("logic_chain", []) for card in cards), limit=8)
+    focus_terms = [word for word in keywords if clean_character_name(word) or word.endswith(("录", "经", "剑", "阵"))][:6]
+    focus = ", ".join(focus_terms) or "阶段目标、修行设定、人物关系"
+    return {
+        "title": f"第{start}-{end}章阶段：{focus_terms[0] if focus_terms else '目标升级'}",
+        "chapter_start": start,
+        "chapter_end": end,
+        "summary": f"本阶段覆盖第{start}-{end}章，围绕 {focus} 推进，完成目标建立、阻碍升级和阶段性信息揭露。",
+        "major_events": [f"{word} 相关事件推进" for word in focus_terms[:5]] or ["阶段目标推进", "阻碍升级", "信息揭露"],
+        "character_arcs": character_arcs,
+        "logic_chain": logic_chain or ["阶段目标驱动行动，阻碍和新信息推动下一阶段"],
+        "open_clues": open_clues,
+        "payoffs": [],
+        "style_notes": ["阶段内保持目标压力与章末钩子"],
+        "writing_lessons": ["用连续小目标支撑大故事推进"],
+        "level": level,
+    }
+
+
+def heuristic_book_report(
+    chapter_cards: List[Dict[str, Any]],
+    arc_cards: List[Dict[str, Any]],
+    style_samples: List[Dict[str, Any]],
+    plan: AnalysisPlan,
+) -> Dict[str, Any]:
+    texts = [str(item.get("summary", "")) for item in chapter_cards] + [str(item.get("summary", "")) for item in arc_cards]
+    keywords = meaningful_keywords(texts, limit=16)
+    arc_titles = [
+        f"第{item.get('chapter_start', '?')}-{item.get('chapter_end', '?')}章：{item.get('title', '阶段推进')}"
+        for item in arc_cards[:12]
+    ]
+    logic_notes = _as_text_list(_flatten(item.get("logic_chain", []) for item in arc_cards), limit=10)
+    writing_lessons = _as_text_list(_flatten(item.get("writing_lessons", []) for item in arc_cards), limit=8)
+    focus_keywords = [word for word in keywords if clean_character_name(word) or word.endswith(("录", "经", "剑", "阵"))][:6]
+    focus_text = ", ".join(focus_keywords) or "修行设定、人物关系、阶段冲突"
+    if arc_cards:
+        first = arc_cards[0]
+        middle = arc_cards[len(arc_cards) // 2]
+        last = arc_cards[-1]
+        summary = (
+            f"全书按 {len(arc_cards)} 个阶段推进。前段第{first.get('chapter_start', '?')}-{first.get('chapter_end', '?')}章："
+            f"{_trim(str(first.get('summary', '')), 120)}；中段第{middle.get('chapter_start', '?')}-{middle.get('chapter_end', '?')}章："
+            f"{_trim(str(middle.get('summary', '')), 120)}；后段第{last.get('chapter_start', '?')}-{last.get('chapter_end', '?')}章："
+            f"{_trim(str(last.get('summary', '')), 120)}。核心线索集中在 {focus_text}。"
+        )
+    else:
+        summary = f"全书围绕 {', '.join(keywords[:6])} 等核心元素推进，采用 {plan.mode} 分层拆书后可见：章节通过阶段目标、持续悬念和阶段兑现形成长线阅读动力。"
+    return {
+        "summary": summary,
+        "style": {
+            "tone": "商业类型小说语气，重目标、冲突和反馈",
+            "pacing": "以章节小目标推动，结尾保留悬念",
+            "sentence": "中短句为主，便于连续阅读",
+            "dialogue_ratio": "中等",
+            "description_ratio": "适中",
+            "hooks": ["压力开场", "反转信息", "阶段奖励", "新危机"],
+            "conflicts": ["身份差异", "资源争夺", "秘密暴露", "阵营对抗"],
+            "reader_rewards": ["升级", "打脸", "解谜", "关系推进"],
+        },
+        "plot_arcs": arc_titles or [f"{word} 相关剧情线" for word in keywords[:5]],
+        "logic_notes": logic_notes or ["保持人物目标、因果线和时间线连续"],
+        "writing_lessons": writing_lessons or ["每章建立明确目标与阻碍", "大故事套小故事，阶段性兑现爽点"],
+    }
+
+
+CHARACTER_STOPWORDS = {
+    "一个",
+    "这个",
+    "那个",
+    "自己",
+    "他们",
+    "我们",
+    "众人",
+    "小辈",
+    "后辈",
+    "师叔",
+    "师兄",
+    "师弟",
+    "师父",
+    "童儿",
+    "同伴",
+    "老道士",
+    "道人",
+    "弟子",
+    "王爷",
+    "高手",
+    "元气",
+    "方向",
+    "应该",
+    "宗主",
+    "平日",
+    "颜色",
+    "水潭",
+    "方法",
+    "皮肤",
+    "明白",
+    "年轻人",
+    "修为",
+    "境界",
+    "剑气",
+    "宗门",
+    "仙道",
+    "时间",
+    "时候",
+    "心中",
+    "脸上",
+    "眼中",
+}
+
+GENERIC_KEYWORD_FRAGMENTS = (
+    "本片段",
+    "展开",
+    "摘要",
+    "结构功能",
+    "推进阶段",
+    "保留",
+    "节拍",
+    "人物推进",
+    "因果逻辑",
+    "开放伏笔",
+    "标并",
+    "结尾",
+    "围绕",
+    "本阶段",
+    "相关信息",
+    "本地",
+    "关键词",
+    "不过",
+    "此时",
+    "被他",
+    "方式",
+    "然而",
+    "珣师弟",
+    "剑意雷光",
+    "意阻",
+    "嗡然",
+    "时辰",
+    "笑道",
+    "击落",
+    "怨气",
+    "妖身",
+    "依然",
+    "所染",
+)
+
+TITLE_SUFFIXES = ("老道士", "师叔", "师兄", "师弟", "师姐", "师妹", "师父", "师尊", "长老", "世子")
+KEEP_TITLE_SUFFIXES = ("散人", "真人", "老祖", "道人")
+ACTION_WORDS = (
+    "说道",
+    "问道",
+    "笑道",
+    "喝道",
+    "叫道",
+    "叹道",
+    "沉声",
+    "低声",
+    "冷笑",
+    "点头",
+    "摇头",
+    "皱眉",
+    "闻言",
+    "心中",
+    "脸色",
+    "眼中",
+    "身形",
+    "手中",
+    "看着",
+    "望着",
+    "想起",
+    "知道",
+    "觉得",
+    "提醒",
+    "恨声",
+)
+
+
+def extract_character_mentions(content: str, limit: int = 8) -> List[Dict[str, str]]:
+    scores: Counter[str] = Counter()
+    contexts: Dict[str, str] = {}
+    title_pattern = r"([\u4e00-\u9fff]{1,4}(?:老道士|师叔|师兄|师弟|师姐|师妹|师父|师尊|长老|世子|散人|真人|老祖|道人))"
+    action_pattern = r"([\u4e00-\u9fff]{2,4})(?:" + "|".join(ACTION_WORDS) + r")"
+    single_surnames = "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦许何吕张孔曹严华金魏陶姜谢邹喻柏水窦章云苏潘葛范彭郎鲁韦昌马苗方俞任袁柳鲍史唐费廉岑薛雷贺倪汤罗毕郝邬安常乐时傅皮卞齐康伍余元卜顾孟平黄穆萧尹姚邵湛汪祁毛禹狄米贝明伏成戴谈宋庞熊纪舒屈项祝董梁杜阮蓝闵席季强贾路江童颜郭梅盛林刁钟徐邱骆高夏蔡田胡凌霍虞柯管卢莫房解应宗丁宣邓郁单杭洪左石崔吉龚程陆荣翁荀惠甄宁甘武符刘景詹龙叶"
+    compound_surnames = "司马|诸葛|欧阳|上官|慕容|东方|宇文|长孙|令狐|轩辕"
+    surname_pattern = rf"((?:{compound_surnames}|[{single_surnames}])[\u4e00-\u9fff]{{1,2}}?)(?=[，。、“”！？!?\s]|在|又|和|与|对|向|把|将|被|从|给|为|是|说|想|问|道|恨|看|入|出|提|用|拿|到)"
+
+    for pattern in (title_pattern, action_pattern, surname_pattern):
+        for match in re.finditer(pattern, content):
+            name = clean_character_name(match.group(1))
+            if not name:
+                continue
+            scores[name] += 3 if pattern == title_pattern else 1
+            contexts.setdefault(name, _nearby_text(content, match.start(), match.end()))
+
+    for name in re.findall(r"《([^》]{2,6})》", content):
+        cleaned = clean_character_name(name)
+        if cleaned:
+            scores[cleaned] += 1
+            contexts.setdefault(cleaned, "标题或专名")
+
+    payload: List[Dict[str, str]] = []
+    for name, _ in scores.most_common(limit):
+        payload.append(
+            {
+                "name": name,
+                "role": infer_character_role(name, contexts.get(name, "")),
+                "motivation": infer_motivation(contexts.get(name, "")),
+                "state": contexts.get(name, "")[:120],
+            }
+        )
+    return payload
+
+
+def meaningful_keywords(texts: Iterable[str], limit: int = 12) -> List[str]:
+    words = top_keywords(texts, limit=limit * 4)
+    result: List[str] = []
+    for word in words:
+        if any(fragment in word for fragment in GENERIC_KEYWORD_FRAGMENTS):
+            continue
+        if any(char in word for char in "的他她它"):
+            continue
+        if len(word) < 2:
+            continue
+        result.append(word)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def clean_character_name(name: str) -> str:
+    name = re.sub(r"^[这那一几某个]+", "", name.strip(" ，。！？、：“”\"'"))
+    for suffix in TITLE_SUFFIXES:
+        if name.endswith(suffix):
+            base = name[: -len(suffix)]
+            if len(base) < 2:
+                return ""
+            name = base
+            break
+    if name.endswith("老") and len(name) >= 3:
+        name = name[:-1]
+    if name.endswith("师") and len(name) >= 3:
+        name = name[:-1]
+    if any(name.endswith(suffix) for suffix in KEEP_TITLE_SUFFIXES):
+        pass
+    if len(name) < 2 or len(name) > 5:
+        return ""
+    if any(char in name for char in "的得着过在了不没很又还与和及或而其此他她你我咱俺们是就都个从也只"):
+        return ""
+    if name.startswith(("但", "就", "看", "对", "被", "把", "将", "有", "无", "可", "若", "却", "便", "只", "正", "连", "小", "老", "大", "忙", "先", "后", "从", "并", "等", "多", "好", "每", "既", "凡", "当", "原", "于", "以", "由", "问", "答", "听", "说", "见", "似", "忽", "最", "更", "再", "已", "尽")):
+        return ""
+    if name.endswith(("吧", "日", "手", "扬", "刻", "色", "望", "星", "处", "由", "正", "潭", "为", "谢", "肤", "子", "白", "吗", "爷", "法", "点", "入", "无", "大", "高", "强", "起", "开", "坐", "露", "喘", "须", "里", "来", "去", "上", "下", "中", "前", "后", "边", "外", "内", "些", "界", "宗")):
+        return ""
+    if name.endswith("人") and not any(name.endswith(suffix) for suffix in KEEP_TITLE_SUFFIXES):
+        return ""
+    if any(fragment in name for fragment in ("老道", "道士", "小辈", "后辈", "众人", "光影", "身子", "快嘴", "时候", "笑脸", "低声", "通玄界", "大伙儿", "明心剑", "水底", "金瞳", "盛举")):
+        return ""
+    if name in CHARACTER_STOPWORDS:
+        return ""
+    if re.search(r"(时候|自己|什么|怎么|为何|这里|那里|只是|已经|没有|可以|便是|正是|此时|无疑)$", name):
+        return ""
+    return name
+
+
+def infer_character_role(name: str, context: str) -> str:
+    if any(word in name or word in context for word in ("师叔", "师父", "师尊", "长老", "真人", "老祖", "散人")):
+        return "修行势力中的长辈/强者"
+    if any(word in context for word in ("师兄", "师弟", "童儿", "小辈", "道童")):
+        return "门派弟子/同门"
+    if any(word in context for word in ("敌", "恨", "杀", "血魇", "阴毒")):
+        return "冲突对象"
+    return "剧情人物"
+
+
+def infer_motivation(context: str) -> str:
+    if any(word in context for word in ("追", "查", "真相", "秘密")):
+        return "追查线索"
+    if any(word in context for word in ("修炼", "修为", "境界", "仙道")):
+        return "提升修为/求道"
+    if any(word in context for word in ("救", "护", "帮")):
+        return "保护或协助他人"
+    if any(word in context for word in ("杀", "恨", "仇")):
+        return "复仇或对抗"
+    return "围绕当前目标行动"
+
+
+def extract_event_sentences(content: str, keywords: List[str], characters: List[Dict[str, str]], limit: int = 5) -> List[str]:
+    names = [item["name"] for item in characters]
+    sentences = split_sentences(content)
+    scored: List[Tuple[int, str]] = []
+    for sentence in sentences:
+        score = 0
+        score += sum(2 for name in names if name in sentence)
+        score += sum(1 for word in keywords[:6] if word in sentence)
+        score += sum(1 for word in ("发现", "决定", "出手", "追", "杀", "救", "逃", "修炼", "暴露", "交易", "冲突", "计划") if word in sentence)
+        if score > 0 and 18 <= len(sentence) <= 180:
+            scored.append((score, sentence))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [_trim(sentence, 120) for _, sentence in scored[:limit]]
+
+
+def extract_local_facts(content: str, keywords: List[str], limit: int = 6) -> List[Dict[str, str]]:
+    facts: List[Dict[str, str]] = []
+    for sentence in split_sentences(content):
+        if not any(word in sentence for word in ("修为", "境界", "法宝", "剑气", "血魇", "宗门", "仙道", "散人", "真人", "老祖", "阵法", "禁制", "丹药", "元神", "通玄", "连霞山", "坐忘峰")):
+            continue
+        fact_type = "设定"
+        if any(word in sentence for word in ("因为", "所以", "否则", "若能", "如果")):
+            fact_type = "因果"
+        elif any(word in sentence for word in ("修为", "境界", "元神", "血魇")):
+            fact_type = "能力/修行"
+        elif any(word in sentence for word in ("法宝", "剑气", "丹药", "阵法", "禁制")):
+            fact_type = "道具/术法"
+        facts.append({"type": fact_type, "content": _trim(sentence, 160), "evidence": "本地逻辑抽取"})
+        if len(facts) >= limit:
+            break
+    if len(facts) < limit:
+        for word in keywords[: limit - len(facts)]:
+            facts.append({"type": "关键词", "content": word, "evidence": "本地关键词统计"})
+    return facts
+
+
+def extract_local_clues(content: str, limit: int = 4) -> List[Dict[str, str]]:
+    clues: List[Dict[str, str]] = []
+    for sentence in split_sentences(content):
+        if not any(word in sentence for word in ("不知", "为何", "秘密", "疑", "似乎", "忽然", "总有一天", "未明", "真相", "阴毒", "诡谲", "隐约", "殊不知", "机缘", "如果到时不成")):
+            continue
+        clues.append({"content": _trim(sentence, 150), "payoff_hint": "后续章节需要确认原因、代价或回收方式"})
+        if len(clues) >= limit:
+            break
+    return clues
+
+
+def extract_local_relations(content: str, characters: List[Dict[str, str]], limit: int = 6) -> List[Dict[str, str]]:
+    names = [item["name"] for item in characters]
+    relations: List[Dict[str, str]] = []
+    seen = set()
+    for sentence in split_sentences(content):
+        present = [name for name in names if name in sentence]
+        if len(present) < 2:
+            continue
+        for source, target in zip(present, present[1:]):
+            relation_type = infer_relation_type(sentence)
+            key = (source, target, relation_type)
+            if key in seen:
+                continue
+            seen.add(key)
+            relations.append(
+                {
+                    "source": source,
+                    "target": target,
+                    "type": relation_type,
+                    "evidence": _trim(sentence, 140),
+                }
+            )
+            if len(relations) >= limit:
+                return relations
+    return relations
+
+
+def infer_relation_type(sentence: str) -> str:
+    if any(word in sentence for word in ("师叔", "师兄", "师弟", "师父", "同门", "宗门")):
+        return "同门/师承"
+    if any(word in sentence for word in ("杀", "恨", "仇", "敌", "斗", "血魇", "冲突")):
+        return "冲突"
+    if any(word in sentence for word in ("救", "帮", "合作", "联手", "提醒")):
+        return "协作"
+    return "关联"
+
+
+def split_sentences(content: str) -> List[str]:
+    return [
+        " ".join(sentence.split())
+        for sentence in re.split(r"(?<=[。！？!?])\s*", content)
+        if sentence and len(sentence.strip()) >= 8
+    ]
+
+
+def _nearby_text(content: str, start: int, end: int, radius: int = 80) -> str:
+    return " ".join(content[max(0, start - radius) : min(len(content), end + radius)].split())
+
+
+def _merge_character_payloads(items: List[Any], limit: int) -> List[Dict[str, str]]:
+    merged: Dict[str, Dict[str, str]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = clean_character_name(str(item.get("name", "")))
+        if not name:
+            continue
+        current = merged.setdefault(name, {"name": name, "role": "", "motivation": "", "state": ""})
+        for key in ("role", "motivation", "state"):
+            if item.get(key) and len(str(item.get(key))) > len(current.get(key, "")):
+                current[key] = str(item.get(key))
+    return list(merged.values())[:limit]
+
+
+def _character_lines(items: List[Any], limit: int) -> List[str]:
+    lines = _as_text_list(items, limit=limit * 3)
+    result: List[str] = []
+    for line in lines:
+        name = line.split("：", 1)[0].strip()
+        if clean_character_name(name):
+            result.append(line)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _prefer_existing(current: str, candidate: Any) -> str:
+    candidate_text = " ".join(str(candidate or "").split())
+    if not candidate_text:
+        return current or ""
+    current_text = current or ""
+    if not current_text or len(candidate_text) > len(current_text):
+        return candidate_text[:260]
+    return current_text
+
+
+def prune_book_extractions(session: Session, book_id: int) -> Dict[str, int]:
+    chapters = session.exec(select(Chapter).where(Chapter.book_id == book_id)).all()
+    corpus = "\n".join(chapter.content for chapter in chapters)
+    characters = session.exec(select(Character).where(Character.book_id == book_id)).all()
+    kept_names = set()
+    deleted_characters = 0
+
+    for character in characters:
+        cleaned = clean_character_name(character.name)
+        mentions = corpus.count(character.name)
+        if cleaned != character.name or mentions < 2:
+            session.delete(character)
+            deleted_characters += 1
+            continue
+        kept_names.add(character.name)
+
+    deleted_relations = 0
+    relations = session.exec(select(Relation).where(Relation.book_id == book_id)).all()
+    for relation in relations:
+        if relation.source_name not in kept_names or relation.target_name not in kept_names:
+            session.delete(relation)
+            deleted_relations += 1
+
+    session.commit()
+    return {"characters": deleted_characters, "relations": deleted_relations}
+
+
+def reset_book_analysis(session: Session, book_id: int) -> None:
+    for model in (Chunk, Character, Relation, Fact, Clue):
+        records = session.exec(select(model).where(model.book_id == book_id)).all()
+        for record in records:
+            session.delete(record)
+    session.commit()
+
+
+def persist_extractions(
+    session: Session,
+    book_id: int = None,
+    project_id: int = None,
+    chapter_no: int = None,
+    data: Dict[str, Any] = None,
+) -> None:
+    data = data or {}
+    for item in data.get("characters", []) or []:
+        if not isinstance(item, dict):
+            continue
+        name = clean_character_name(str(item.get("name", "")))
+        if name:
+            existing = session.exec(
+                select(Character).where(
+                    Character.book_id == book_id,
+                    Character.project_id == project_id,
+                    Character.name == name,
+                )
+            ).first()
+            if existing:
+                existing.role = _prefer_existing(existing.role, item.get("role", ""))
+                existing.motivation = _prefer_existing(existing.motivation, item.get("motivation", ""))
+                existing.state = _prefer_existing(existing.state, item.get("state", ""))
+                existing.notes = _prefer_existing(existing.notes, item.get("notes", ""))
+                session.add(existing)
+            else:
+                session.add(
+                    Character(
+                        book_id=book_id,
+                        project_id=project_id,
+                        name=name,
+                        role=item.get("role", ""),
+                        motivation=item.get("motivation", ""),
+                        state=item.get("state", ""),
+                        first_seen=str(chapter_no or ""),
+                        notes=item.get("notes", ""),
+                    )
+                )
+    for item in data.get("relations", []) or []:
+        if not isinstance(item, dict):
+            continue
+        source = clean_character_name(str(item.get("source") or item.get("source_name") or ""))
+        target = clean_character_name(str(item.get("target") or item.get("target_name") or ""))
+        relation_type = str(item.get("type", item.get("relation_type", "")) or "关联")
+        if source and target:
+            existing = session.exec(
+                select(Relation).where(
+                    Relation.book_id == book_id,
+                    Relation.project_id == project_id,
+                    Relation.source_name == source,
+                    Relation.target_name == target,
+                    Relation.relation_type == relation_type,
+                )
+            ).first()
+            if existing:
+                existing.evidence = _prefer_existing(existing.evidence, item.get("evidence", ""))
+                session.add(existing)
+            else:
+                session.add(
+                    Relation(
+                        book_id=book_id,
+                        project_id=project_id,
+                        source_name=source,
+                        target_name=target,
+                        relation_type=relation_type,
+                        evidence=item.get("evidence", ""),
+                    )
+                )
+    for item in data.get("facts", []) or []:
+        content = item.get("content") if isinstance(item, dict) else str(item)
+        if content:
+            content = " ".join(str(content).split())[:260]
+            existing = session.exec(
+                select(Fact).where(
+                    Fact.book_id == book_id,
+                    Fact.project_id == project_id,
+                    Fact.chapter_no == chapter_no,
+                    Fact.content == content,
+                )
+            ).first()
+            if not existing:
+                session.add(
+                    Fact(
+                        book_id=book_id,
+                        project_id=project_id,
+                        chapter_no=chapter_no,
+                        fact_type=item.get("type", "general") if isinstance(item, dict) else "general",
+                        content=content,
+                        evidence=item.get("evidence", "") if isinstance(item, dict) else "",
+                    )
+                )
+    for item in data.get("clues", []) or []:
+        content = item.get("content") if isinstance(item, dict) else str(item)
+        if content:
+            content = " ".join(str(content).split())[:260]
+            existing = session.exec(
+                select(Clue).where(
+                    Clue.book_id == book_id,
+                    Clue.project_id == project_id,
+                    Clue.introduced_chapter == chapter_no,
+                    Clue.content == content,
+                )
+            ).first()
+            if not existing:
+                session.add(
+                    Clue(
+                        book_id=book_id,
+                        project_id=project_id,
+                        introduced_chapter=chapter_no,
+                        content=content,
+                        payoff_hint=item.get("payoff_hint", "") if isinstance(item, dict) else "",
+                    )
+                )
+    session.commit()
+
+
+def upsert_style_profile(
+    session: Session,
+    book_id: int,
+    style: Dict[str, Any],
+    lessons: List[Any] = None,
+) -> StyleProfile:
+    lessons = lessons or []
+    profile = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id)).first()
+    if profile is None:
+        profile = StyleProfile(book_id=book_id)
+    profile.tone = str(style.get("tone", ""))
+    profile.pacing = str(style.get("pacing", ""))
+    profile.sentence = str(style.get("sentence", ""))
+    profile.dialogue_ratio = str(style.get("dialogue_ratio", ""))
+    profile.description_ratio = str(style.get("description_ratio", ""))
+    profile.hooks_json = json_dumps(style.get("hooks", []))
+    profile.conflicts_json = json_dumps(style.get("conflicts", []))
+    profile.reader_rewards_json = json_dumps(style.get("reader_rewards", []))
+    profile.lessons_json = json_dumps(lessons)
+    profile.raw_json = json_dumps(style)
+    profile.updated_at = now_utc()
+    session.add(profile)
+    return profile
+
+
+def _normalize_choice(value: str, choices: set, default: str) -> str:
+    normalized = (value or "").strip().lower().replace("-", "_")
+    return normalized if normalized in choices else default
+
+
+def _compact_json(data: Any, max_chars: int) -> str:
+    text = json_dumps(data)
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 40].rstrip() + "\n...（已压缩，保留前部结构）"
+
+
+def _as_text_list(value: Any, limit: int = 8) -> List[str]:
+    if not isinstance(value, list):
+        value = [value] if value else []
+    result: List[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            text = item.get("content") or item.get("summary") or item.get("name") or json_dumps(item)
+        else:
+            text = str(item)
+        text = " ".join(text.split())
+        if text:
+            result.append(text[:220])
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _flatten(groups: Iterable[Any]) -> List[Any]:
+    result: List[Any] = []
+    for group in groups:
+        if isinstance(group, list):
+            result.extend(group)
+        elif group:
+            result.append(group)
+    return result
+
+
+def _item_chapter_start(item: Dict[str, Any]) -> int:
+    return int(item.get("chapter_start") or item.get("chapter_index") or 1)
+
+
+def _item_chapter_end(item: Dict[str, Any]) -> int:
+    return int(item.get("chapter_end") or item.get("chapter_index") or _item_chapter_start(item))
+
+
+def _first_line(text: str) -> str:
+    return " ".join(text.splitlines()[0:1]).strip() or text[:240]
+
+
+def _trim(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def session_for_analysis():
+    from sqlmodel import Session
+
+    from .database import engine
+
+    return Session(engine)
