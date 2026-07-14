@@ -48,6 +48,13 @@ class BookRead(BaseModel):
     chapter_count: int
     summary: str
     style_profile: Dict[str, Any]
+    content_sha256: str = ""
+    duplicate_of_id: Optional[int] = None
+    deduplicated: bool = False
+    provenance: Dict[str, Any] = Field(default_factory=dict)
+    analysis_version: str = ""
+    analysis_mode: str = ""
+    llm_mode: str = ""
 
 
 class StyleProfileRead(BaseModel):
@@ -73,7 +80,13 @@ class JobRead(BaseModel):
     progress: int
     message: str
     result: Dict[str, Any]
+    checkpoint: Dict[str, Any] = Field(default_factory=dict)
     error: str
+    attempts: int = 0
+    max_attempts: int = 0
+    resumable: bool = True
+    cancel_requested: bool = False
+    heartbeat_at: Optional[str] = None
 
 
 class TrendItem(BaseModel):
@@ -98,20 +111,32 @@ class TrendImportRequest(BaseModel):
 class TrendFetchRequest(BaseModel):
     source: str = "qidian_newsign"
     url: Optional[str] = None
+    dynamic: bool = True
 
 
 class TrendMultiFetchRequest(BaseModel):
     sources: List[str] = Field(default_factory=list)
     per_source_limit: int = Field(default=25, ge=5, le=50)
-    include_seed_fallback: bool = True
+    include_seed_fallback: bool = False
+    dynamic: bool = True
 
 
 class LlmSettingsUpdate(BaseModel):
     openai_base_url: str = ""
     openai_api_key: str = ""
+    wire_api: str = "auto"
+    auth_mode: str = "bearer"
     chat_model: str = ""
+    llm_request_timeout_seconds: int = Field(default=240, ge=30, le=1800)
+    llm_max_output_tokens: int = Field(default=4096, ge=256, le=32768)
+    llm_reasoning_effort: str = ""
+    llm_json_mode: str = "auto"
     embedding_model: str = ""
+    embedding_backend: str = "auto"
+    embedding_model_path: str = "BAAI/bge-m3"
     allow_fake_llm: bool = True
+    book_analysis_ai_final_report: bool = True
+    writer_ai_quality_check: bool = True
     clear_api_key: bool = False
 
 
@@ -194,6 +219,15 @@ class DraftUpdate(BaseModel):
 class ContinueWritingRequest(BaseModel):
     start_chapter: int
     count: int = Field(default=3, ge=1, le=20)
+    user_direction: str = ""
+
+
+class NovelMarathonRequest(BaseModel):
+    start_chapter: int = Field(default=1, ge=1, le=2000)
+    target_words: int = Field(default=2_000_000, ge=10_000, le=10_000_000)
+    minimum_chapter: int = Field(default=650, ge=1, le=2000)
+    max_chapter: int = Field(default=680, ge=1, le=2000)
+    audit_every_chapters: int = Field(default=20, ge=0, le=100)
     user_direction: str = ""
 
 

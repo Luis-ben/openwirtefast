@@ -5,3 +5,15 @@
 # 安装：pip install -r backend/requirements-optional.txt
 igraph==1.0.0
 leidenalg==0.12.0
+
+# FlagOpen/FlagEmbedding: 中文长文本语义向量与后续 reranker 接口。
+# 首次使用 BGE-M3 会占用较多磁盘和内存，生产环境建议把模型预下载到本地，
+# 再设置 EMBEDDING_BACKEND=bge_m3 与 EMBEDDING_MODEL_PATH。
+FlagEmbedding>=1.3,<2
+
+# unclecode/crawl4ai: 仅在静态 HTTP 无法解析动态榜单时启用。
+crawl4ai>=0.8,<1
+
+# LangChain/LangGraph: 如需把单机 Job 状态迁移到图式编排，可按部署环境单独安装；
+# 当前默认实现使用内置 SQLite worker，避免为本地原型引入额外服务。
+langgraph>=0.3,<2

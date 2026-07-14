@@ -1,11 +1,16 @@
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, select
 
 from .models import Character, Draft, Fact, PlotArc, Relation, WritingProject
 
 
-def character_task_board(session: Session, project_id: int) -> Dict[str, Any]:
+def character_task_board(
+    session: Session,
+    project_id: int,
+    before_chapter: Optional[int] = None,
+) -> Dict[str, Any]:
     project = session.get(WritingProject, project_id)
     if not project:
         raise ValueError("Project not found.")
@@ -17,10 +22,23 @@ def character_task_board(session: Session, project_id: int) -> Dict[str, Any]:
     ).all()
     facts = session.exec(select(Fact).where(Fact.project_id == project_id).order_by(Fact.chapter_no, Fact.id)).all()
     drafts = session.exec(select(Draft).where(Draft.project_id == project_id).order_by(Draft.chapter_no, Draft.version)).all()
+    if before_chapter is not None:
+        characters = [item for item in characters if _marker_before(item.first_seen, before_chapter)]
+        relations = [
+            item
+            for item in relations
+            if item.chapter_start is None or item.chapter_start < before_chapter
+        ]
+        facts = [
+            item
+            for item in facts
+            if item.chapter_no is None or item.chapter_no < before_chapter
+        ]
+        drafts = [item for item in drafts if item.chapter_no < before_chapter]
     latest = _latest_draft_by_chapter(drafts)
 
     tasks = [_character_task(project, character, relations, arcs, facts, latest) for character in characters]
-    protagonist_name = (project.protagonist or "").strip()
+    protagonist_name = _protagonist_name(project.protagonist)
     if protagonist_name and not any(task["name"] == protagonist_name for task in tasks):
         tasks.insert(
             0,
@@ -183,3 +201,17 @@ def _latest_draft_by_chapter(drafts: List[Draft]) -> List[Draft]:
         if current is None or (draft.version, draft.id or 0) >= (current.version, current.id or 0):
             latest[draft.chapter_no] = draft
     return [latest[key] for key in sorted(latest)]
+
+
+def _protagonist_name(value: str) -> str:
+    text = str(value or "").strip()
+    return re.split(r"[，,、；;（(\s]", text, maxsplit=1)[0][:30] if text else ""
+
+
+def _marker_before(value: str, chapter_no: int) -> bool:
+    if not str(value or "").strip():
+        return True
+    try:
+        return int(str(value).strip()) < chapter_no
+    except ValueError:
+        return True

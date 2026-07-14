@@ -1,12 +1,15 @@
+import asyncio
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, select
 
-from .analyzer import persist_extractions
+from .analyzer import clear_project_chapter_extractions, persist_extractions
 from .character_tasks import character_task_board
-from .llm import LLMClient
+from .config import get_settings
+from .context_compiler import ContextSection, compile_context, format_evidence_hits
+from .llm import LLMClient, is_retryable_llm_error
 from .market import project_market_reference
 from .models import (
     Character,
@@ -60,6 +63,7 @@ async def plan_project_from_material(
   "outline": "全书大纲：按大故事/分卷组织，每个大故事下包含3-8章小故事节奏",
   "plot_arcs": [{{"arc_type":"major/minor/branch/instance","title":"故事线","chapter_start":1,"chapter_end":8,"goal":"目标","conflict":"冲突","payoff":"兑现"}}],
   "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"初始状态"}}],
+  "relations": [{{"source":"人物A","target":"人物B","type":"关系","evidence":"关系依据"}}],
   "facts": [{{"type":"世界观/规则/人物","content":"事实"}}],
   "clues": [{{"content":"长线伏笔","payoff_hint":"回收方向"}}]
 }}
@@ -68,6 +72,7 @@ async def plan_project_from_material(
 - 必须原创规划，不照搬素材中的具体长段表达。
 - 如果素材很散，要主动补齐主角目标、冲突、阶段奖励、伏笔和大故事结构。
 - 保持适合长篇连载：每3-8章一个小故事，每15-30章一个大故事。
+- 总输出控制在 1200 个汉字以内；大纲只写阶段骨架，逐章细节留给章纲生成。
 - 输出只使用合法 JSON。
 
 标题提示：{title_hint}
@@ -109,10 +114,12 @@ async def plan_project_from_material(
                 }
             ],
             "characters": [],
+            "relations": [],
             "facts": [],
             "clues": [],
         },
         temperature=0.45,
+        max_output_tokens=1400,
     )
     protagonist = _project_protagonist(data, material)
     project = WritingProject(
@@ -187,6 +194,7 @@ async def polish_project_material(
 - 必须原创，不复刻具体作者表达或榜单作品设定。
 - 不要把素材写成完整正文，而是扩展成可规划的项目素材。
 - 适配长篇连载：每3-8章小故事、每15-30章大故事，保留事实与伏笔账本。
+- 总输出控制在 700 个汉字以内，每个字段只保留最关键的信息。
 - 输出只使用合法 JSON。
 
 标题提示：{title_hint}
@@ -208,7 +216,13 @@ async def polish_project_material(
 
 用户素材：
 {material[:12000]}"""
-    data = await llm.chat_json(SYSTEM_WRITER, prompt, fallback=fallback, temperature=0.45)
+    data = await llm.chat_json(
+        SYSTEM_WRITER,
+        prompt,
+        fallback=fallback,
+        temperature=0.45,
+        max_output_tokens=800,
+    )
     if not data.get("expanded_material"):
         data["expanded_material"] = fallback["expanded_material"]
     if not data.get("requirements_block"):
@@ -336,9 +350,12 @@ async def generate_bible_and_outline(
   "outline": "全书大纲，按大故事/分卷组织，每个大故事下包含 3-8 章小故事节奏",
   "plot_arcs": [{{"arc_type":"major/minor/branch/instance","title":"故事线","chapter_start":1,"chapter_end":8,"goal":"目标","conflict":"冲突","payoff":"兑现"}}],
   "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"初始状态"}}],
+  "relations": [{{"source":"人物A","target":"人物B","type":"关系","evidence":"关系依据"}}],
   "facts": [{{"type":"世界观/规则/人物","content":"事实"}}],
   "clues": [{{"content":"长线伏笔","payoff_hint":"回收方向"}}]
 }}
+
+输出约束：总输出控制在 1400 个汉字以内；长篇项目只给分卷/阶段骨架，不展开逐章正文；人物、事实和伏笔各保留最关键的 6-10 项。
 
 项目：
 标题：{project.title}
@@ -376,10 +393,12 @@ async def generate_bible_and_outline(
                 }
             ],
             "characters": [],
+            "relations": [],
             "facts": [],
             "clues": [],
         },
         temperature=0.5,
+        max_output_tokens=1600,
     )
     project.bible = str(data.get("bible", ""))
     project.outline = str(data.get("outline", ""))
@@ -402,13 +421,27 @@ async def generate_chapter_plan(
     llm = LLMClient()
     project = _get_project(session, project_id)
     recent = _recent_context(session, project_id, chapter_no)
-    memory = _ledger_context(session, project_id)
+    memory = _ledger_context(session, project_id, before_chapter=chapter_no)
     board = project_board(session, project_id)
     board_context = _format_board_context(board)
-    task_context = _format_character_tasks(character_task_board(session, project_id))
+    task_context = _format_character_tasks(
+        character_task_board(session, project_id, before_chapter=chapter_no)
+    )
     query = f"{project.title} {project.genre} {project.protagonist} {project.requirements} {user_direction}"
     project_hits = search_project_memory(session, project_id, query, limit=8, before_chapter=chapter_no)
-    project_memory_context = _format_memory_hits(project_hits)
+    compiled_context = compile_context(
+        [
+            ContextSection("创作圣经", project.bible, priority=100, max_chars=7000, required=True),
+            ContextSection("全书大纲", project.outline, priority=98, max_chars=7000, required=True),
+            ContextSection("最近章节", recent, priority=96, max_chars=4200, required=True),
+            ContextSection("事实与伏笔", memory, priority=97, max_chars=4600, required=True),
+            ContextSection("阶段看板", board_context, priority=78, max_chars=2600),
+            ContextSection("人物任务板", task_context, priority=84, max_chars=3000),
+            ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=86, max_chars=4800),
+            ContextSection("用户本章方向", user_direction, priority=100, max_chars=1600, required=bool(user_direction)),
+        ],
+        token_budget=max(6000, int(get_settings().writer_context_token_budget * 0.75)),
+    )
     prompt = f"""请生成第 {chapter_no} 章章纲，输出 JSON：
 {{
   "title": "章节标题",
@@ -418,51 +451,16 @@ async def generate_chapter_plan(
   "scenes": [{{"title":"场景标题","pov":"视角人物","location":"地点","goal":"场景目标","obstacle":"阻碍","conflict":"冲突","turn":"转折","hook":"钩子"}}]
 }}
 
-创作圣经：
-{project.bible}
+总输出控制在 700 个汉字以内，场景保留 3-5 个，信息必须具体可写。
 
-全书大纲：
-{project.outline}
-
-最近章节：
-{recent}
-
-事实与伏笔：
-{memory}
-
-阶段看板：
-{board_context}
-
-人物任务板：
-{task_context}
-
-检索到的项目旧记忆：
-{project_memory_context}
-
-用户本章方向：
-{user_direction}"""
+按优先级和上下文预算编译后的资料：
+{compiled_context["text"]}"""
     data = await llm.chat_json(
         SYSTEM_WRITER,
         prompt,
-        fallback={
-            "title": f"第{chapter_no}章 新的阻碍",
-            "arc": "第一大故事：目标建立与压力升级",
-            "brief": "主角承接上一章问题，尝试推进目标，却遇到新的信息差与人物阻碍。",
-            "detailed": "场景一：明确本章目标。场景二：遭遇阻碍并暴露关系。场景三：以新发现或危机收尾。",
-            "scenes": [
-                {
-                    "title": "目标建立",
-                    "pov": project.protagonist or "主角",
-                    "location": "关键地点",
-                    "goal": "明确本章行动目标",
-                    "obstacle": "信息差和外部阻力",
-                    "conflict": "目标与阻碍正面碰撞",
-                    "turn": "发现新线索",
-                    "hook": "结尾出现新危机",
-                }
-            ],
-        },
+        fallback=_demo_chapter_plan_fallback(project, chapter_no, user_direction),
         temperature=0.45,
+        max_output_tokens=900,
     )
     plan = session.exec(
         select(ChapterPlan).where(ChapterPlan.project_id == project_id, ChapterPlan.chapter_no == chapter_no)
@@ -499,87 +497,84 @@ async def generate_draft(
         plan = await generate_chapter_plan(session, project_id, chapter_no, user_direction)
 
     recent = _recent_context(session, project_id, chapter_no, limit=3)
-    ledger = _ledger_context(session, project_id)
+    ledger = _ledger_context(session, project_id, before_chapter=chapter_no)
     style = _style_reference(session, project.style_reference_book_id)
     board = project_board(session, project_id)
     board_context = _format_board_context(board)
-    task_context = _format_character_tasks(character_task_board(session, project_id))
+    task_context = _format_character_tasks(
+        character_task_board(session, project_id, before_chapter=chapter_no)
+    )
     query = f"{project.title} {project.genre} {project.protagonist} {plan.title} {plan.brief} {plan.detailed} {user_direction}"
     project_hits = search_project_memory(session, project_id, query, limit=10, before_chapter=chapter_no)
-    project_memory_context = _format_memory_hits(project_hits)
-    retrieved = await memory_index.search(
-        session,
-        query,
-        book_id=project.style_reference_book_id,
-        limit=5,
+    retrieved = []
+    if project.style_reference_book_id is not None:
+        retrieved = await memory_index.search(
+            session,
+            query,
+            book_id=project.style_reference_book_id,
+            limit=5,
+        )
+    compiled_context = compile_context(
+        [
+            ContextSection("项目圣经", project.bible, priority=100, max_chars=7000, required=True),
+            ContextSection("全书大纲", project.outline, priority=98, max_chars=7000, required=True),
+            ContextSection("本章大致走向", plan.brief, priority=100, max_chars=1800, required=True),
+            ContextSection("本章细纲", plan.detailed, priority=100, max_chars=3500, required=True),
+            ContextSection("最近章节", recent, priority=96, max_chars=5000, required=True),
+            ContextSection("事实与伏笔账本", ledger, priority=97, max_chars=5000, required=True),
+            ContextSection("阶段看板", board_context, priority=76, max_chars=2600),
+            ContextSection("人物任务板", task_context, priority=82, max_chars=3000),
+            ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=84, max_chars=5000),
+            ContextSection("参考文风特征", str(style), priority=48, max_chars=2600),
+            ContextSection("参考书检索证据", format_evidence_hits(retrieved, "B"), priority=30, max_chars=3600),
+            ContextSection("用户补充", user_direction, priority=100, max_chars=1600, required=bool(user_direction)),
+        ],
+        token_budget=get_settings().writer_context_token_budget,
     )
-    reference_memory = "\n".join(item["content"] for item in retrieved)[:5000]
     prompt = f"""请写第 {chapter_no} 章正文，输出 JSON：
 {{
   "title": "章节标题",
   "content": "正文，中文网文连载风格，先完成流畅叙事，不要夹杂分析说明",
   "summary": "本章摘要",
   "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"章末状态"}}],
-  "facts": [{{"type":"人物/世界观/因果/时间线","content":"新增或改变的事实"}}],
-  "clues": [{{"content":"新增或推进的伏笔","payoff_hint":"回收方向"}}]
+  "relations": [{{"source":"人物A","target":"人物B","type":"本章关系变化","evidence":"正文证据"}}],
+  "facts": [{{"type":"人物/世界观/因果/时间线","content":"新增或改变后的事实","supersedes":["被替代的旧事实原文"]}}],
+  "clues": [{{"content":"伏笔内容","payoff_hint":"回收方向","action":"open/advanced/resolved","matches":"账本中被推进或回收的伏笔原文"}}]
 }}
 
 硬性要求：
 - 原创表达，不复制参考文本句子。
 - 严格承接最近章节和事实账本，避免人物状态错乱。
 - 先按章纲完成主线，再补足细节、动作、心理和对话。
+- 正文目标 2200-3000 个汉字；优先保证完整场景、关键兑现和结尾钩子。
 - 章节末尾要留下下一章推进点。
+- 引用标记只用于核对来源，不得出现在正文。
+- 事实变化时用 supersedes 指向旧事实原文；推进或回收旧伏笔时用 matches 精确引用账本文本，禁止把同一伏笔重复登记为新伏笔。
 
-项目圣经：
-{project.bible}
-
-全书大纲：
-{project.outline}
-
-本章大致走向：
-{plan.brief}
-
-本章细纲：
-{plan.detailed}
-
-最近章节：
-{recent}
-
-事实与伏笔账本：
-{ledger}
-
-阶段看板：
-{board_context}
-
-人物任务板：
-{task_context}
-
-检索到的项目旧记忆：
-{project_memory_context}
-
-参考风格特征：
-{style}
-
-参考文本检索片段，仅用于高层节奏学习，不可复述：
-{reference_memory}
-
-用户补充：
-{user_direction}
+按优先级和上下文预算编译后的资料：
+{compiled_context["text"]}
 
 是否重写：{rewrite}"""
-    data = await llm.chat_json(
-        SYSTEM_WRITER,
-        prompt,
-        fallback={
-            "title": plan.title or f"第{chapter_no}章",
-            "content": "夜色压低下来，主角终于把散乱的线索连成一条线。上一章留下的问题没有消失，反而在新的证据面前变得更加锋利。他知道自己必须做出选择，否则所有人都会被拖进更深的局里。\n\n门外传来脚步声，他把信收好，迎向那个本不该出现的人。",
-            "summary": "主角承接前文危机，发现新的线索，并被迫面对下一步选择。",
-            "characters": [],
-            "facts": [],
-            "clues": [],
-        },
-        temperature=0.7,
-    )
+    fallback = _demo_draft_fallback(project, plan, chapter_no, user_direction, recent, ledger)
+    settings = get_settings()
+    if llm.available and settings.llm_max_output_tokens <= 2400:
+        data = await _generate_segmented_draft(
+            llm,
+            project,
+            plan,
+            chapter_no,
+            user_direction,
+            compiled_context["text"],
+            fallback,
+        )
+    else:
+        data = await llm.chat_json(
+            SYSTEM_WRITER,
+            prompt,
+            fallback=fallback,
+            temperature=0.7,
+            max_output_tokens=2600,
+        )
     last = session.exec(
         select(Draft)
         .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
@@ -595,24 +590,232 @@ async def generate_draft(
         word_count=count_cjk_words(str(data.get("content", ""))),
         version=version,
     )
-    session.add(draft)
-    session.commit()
-    persist_extractions(session, project_id=project_id, chapter_no=chapter_no, data=data)
-    await quality_check(session, project_id, chapter_no, draft.id)
-    session.refresh(draft)
-    return draft
+    quality_data = await _quality_check_data(session, project, draft)
+    return _persist_complete_draft(
+        session,
+        draft=draft,
+        extraction_data=data,
+        quality_data=quality_data,
+        replace_chapter=last is not None,
+    )
 
 
-async def extract_draft_memory(session: Session, project_id: int, chapter_no: int, draft: Draft) -> Dict[str, Any]:
-    project = _get_project(session, project_id)
+async def _generate_segmented_draft(
+    llm: LLMClient,
+    project: WritingProject,
+    plan: ChapterPlan,
+    chapter_no: int,
+    user_direction: str,
+    compiled_context: str,
+    fallback: Dict[str, Any],
+) -> Dict[str, Any]:
+    first_prompt = f"""请写第 {chapter_no} 章正文的前半章，直接输出正文纯文本，不要 JSON、标题、分析或 Markdown。
+
+硬性要求：
+- 目标 1100-1400 个汉字，完成开场、目标建立和冲突升级，在明确的中段转折处停下。
+- 严格遵守章纲、最近章节和事实账本；不要提前写本章结局。
+- 使用中文网文连载风格、短段落和有效对话，引用标记不得进入正文。
+
+用户补充：{user_direction}
+
+按优先级和上下文预算编译后的资料：
+{compiled_context}"""
+    first_half = await _write_draft_segment(
+        llm,
+        first_prompt,
+        max_output_tokens=1400,
+        min_chars=1000,
+    )
+    second_prompt = f"""请承接已经写好的前半章，完成第 {chapter_no} 章后半章，直接输出正文纯文本，不要 JSON、标题、分析或 Markdown。
+
+硬性要求：
+- 后半章目标 1300-1600 个汉字，从前半章最后动作立即续写，不回顾、不复述。
+- 完成章纲的转折、兑现和结尾钩子，不得省略收尾场景。
+
+项目：{project.title}
+本章标题方向：{plan.title}
+本章走向：{plan.brief}
+本章细纲：{plan.detailed}
+用户补充：{user_direction}
+
+已完成的前半章：
+{first_half}"""
+    second_half = await _write_draft_segment(
+        llm,
+        second_prompt,
+        max_output_tokens=1700,
+        min_chars=1200,
+    )
+    combined = "\n\n".join([first_half, second_half])
+    metadata_prompt = f"""请从完整章节中抽取写作记忆，输出合法 JSON，不要包含正文：
+{{
+  "title": "章节标题",
+  "summary": "整章摘要，100-180字",
+  "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"章末状态"}}],
+  "relations": [{{"source":"人物A","target":"人物B","type":"本章关系变化","evidence":"正文证据"}}],
+  "facts": [{{"type":"人物/世界观/因果/时间线","content":"新增或改变后的事实","supersedes":["被替代的旧事实原文"]}}],
+  "clues": [{{"content":"伏笔内容","payoff_hint":"回收方向","action":"open/advanced/resolved","matches":"账本中被推进或回收的伏笔原文"}}]
+}}
+
+每类最多保留 6 项，只记录正文明确发生的内容。
+
+项目：{project.title}
+章纲标题：{plan.title}
+完整正文：
+{combined}"""
+    grounded_summary = _manual_summary(combined)
+    metadata_fallback = {
+        "title": plan.title or str(fallback.get("title") or f"第{chapter_no}章"),
+        "summary": grounded_summary,
+        "characters": [],
+        "relations": [],
+        "facts": [
+            {
+                "type": "章节摘要",
+                "content": grounded_summary,
+                "evidence": "正文自动摘要",
+            }
+        ],
+        "clues": [],
+    }
+    try:
+        data = await llm.chat_json(
+            SYSTEM_WRITER,
+            metadata_prompt,
+            fallback=metadata_fallback,
+            temperature=0.2,
+            max_output_tokens=600,
+            stream=True,
+        )
+    except Exception as exc:
+        if not is_retryable_llm_error(exc):
+            raise
+        data = dict(metadata_fallback)
+        data["analysis_warnings"] = [f"记忆抽取中转失败，已使用正文兜底：{exc}"]
+    data = _ground_draft_metadata(data, combined)
+    data["content"] = combined
+    if not data.get("title"):
+        data["title"] = plan.title or f"第{chapter_no}章"
+    if not data.get("summary") or data.get("summary") == metadata_fallback.get("summary"):
+        data["summary"] = _manual_summary(combined)
+    return data
+
+
+def _ground_draft_metadata(data: Dict[str, Any], content: str) -> Dict[str, Any]:
+    """Drop character and relation records that have no literal support in the draft."""
+    grounded = dict(data or {})
+    characters = []
+    for item in grounded.get("characters", []) or []:
+        if not isinstance(item, dict):
+            continue
+        name = "".join(str(item.get("name") or "").split())
+        if name and name in content:
+            characters.append(item)
+    relations = []
+    for item in grounded.get("relations", []) or []:
+        if not isinstance(item, dict):
+            continue
+        source = "".join(str(item.get("source") or item.get("source_name") or "").split())
+        target = "".join(str(item.get("target") or item.get("target_name") or "").split())
+        if source and target and source in content and target in content:
+            relations.append(item)
+    grounded["characters"] = characters
+    grounded["relations"] = relations
+    return grounded
+
+
+def _clean_draft_segment(content: str) -> str:
+    cleaned = str(content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:text|markdown)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+async def _write_draft_segment(
+    llm: LLMClient,
+    prompt: str,
+    *,
+    max_output_tokens: int,
+    min_chars: int,
+    max_attempts: int = 5,
+) -> str:
+    accumulated = ""
+    last = ""
+    useful_threshold = min(200, max(40, min_chars // 4))
+    for attempt in range(max(1, max_attempts)):
+        if accumulated:
+            remaining = max(1, min_chars - count_cjk_words(accumulated))
+            retry_prompt = f"""{prompt}
+
+下面是已经写出的本段正文。请从最后一个动作立即续写，不回顾、不复述，
+至少再补 {remaining} 个汉字，直到本段完整。只输出新增正文：
+{accumulated}"""
+        else:
+            retry_note = ""
+            if attempt:
+                retry_note = (
+                    f"\n\n上次输出过短。请重新完整写出本段，至少 {min_chars} 个汉字；"
+                    "直接写正文，不要解释、道歉或只写开头一句。"
+                )
+            retry_prompt = prompt + retry_note
+        try:
+            piece = _clean_draft_segment(
+                await llm.chat(
+                    SYSTEM_WRITER,
+                    retry_prompt,
+                    temperature=0.7,
+                    max_output_tokens=max_output_tokens,
+                    stream=True,
+                )
+            )
+        except Exception as exc:
+            if attempt + 1 >= max_attempts or not is_retryable_llm_error(exc):
+                raise
+            await asyncio.sleep(min(8, 2 ** attempt))
+            continue
+        piece_count = count_cjk_words(piece)
+        if not accumulated and piece_count >= min_chars:
+            return piece
+        if accumulated:
+            if _segment_rewrites_existing(accumulated, piece):
+                if piece_count > count_cjk_words(accumulated):
+                    accumulated = piece
+            elif piece_count >= max(40, useful_threshold // 2):
+                accumulated = f"{accumulated}\n\n{piece}".strip()
+        elif piece_count >= useful_threshold:
+            accumulated = piece
+        last = accumulated or piece
+        if count_cjk_words(last) >= min_chars:
+            return last
+    raise RuntimeError(
+        f"Draft segment returned only {count_cjk_words(last)} Chinese characters; "
+        "refusing to save a partial chapter."
+    )
+
+
+def _segment_rewrites_existing(existing: str, candidate: str) -> bool:
+    left = re.sub(r"\s+", "", existing)
+    right = re.sub(r"\s+", "", candidate)
+    if len(left) < 60 or len(right) < 60:
+        return False
+    prefix = left[:60]
+    return right.startswith(prefix) or left.startswith(right[:60])
+
+
+async def _extract_draft_memory_data(
+    session: Session,
+    project: WritingProject,
+    draft: Draft,
+) -> Dict[str, Any]:
     llm = LLMClient()
     prompt = f"""请从用户修订后的章节正文中抽取长篇写作记忆，输出 JSON：
 {{
   "summary": "本章摘要",
   "characters": [{{"name":"人物","role":"定位","motivation":"动机","state":"章末状态"}}],
   "relations": [{{"source":"人物A","target":"人物B","type":"关系","evidence":"证据"}}],
-  "facts": [{{"type":"人物/世界观/因果/时间线/道具/能力","content":"事实","evidence":"证据"}}],
-  "clues": [{{"content":"新增或推进的伏笔","payoff_hint":"回收方向"}}]
+  "facts": [{{"type":"人物/世界观/因果/时间线/道具/能力","content":"事实","evidence":"证据","supersedes":["被替代的旧事实原文"]}}],
+  "clues": [{{"content":"伏笔内容","payoff_hint":"回收方向","action":"open/advanced/resolved","matches":"账本中被推进或回收的伏笔原文"}}]
 }}
 
 项目圣经：
@@ -634,6 +837,7 @@ async def extract_draft_memory(session: Session, project_id: int, chapter_no: in
             "clues": [],
         },
         temperature=0.2,
+        max_output_tokens=900,
     )
     if not data.get("facts"):
         data["facts"] = [
@@ -645,10 +849,29 @@ async def extract_draft_memory(session: Session, project_id: int, chapter_no: in
         ]
     if data.get("summary"):
         draft.summary = str(data.get("summary", draft.summary))
+    return data
+
+
+async def extract_draft_memory(session: Session, project_id: int, chapter_no: int, draft: Draft) -> Dict[str, Any]:
+    project = _get_project(session, project_id)
+    if draft.project_id != project_id or draft.chapter_no != chapter_no:
+        raise ValueError("Draft does not belong to this project chapter.")
+    data = await _extract_draft_memory_data(session, project, draft)
+    try:
         session.add(draft)
+        persist_extractions(
+            session,
+            project_id=project_id,
+            chapter_no=chapter_no,
+            data=data,
+            replace_chapter=draft.version > 1,
+            commit=False,
+        )
         session.commit()
-        session.refresh(draft)
-    persist_extractions(session, project_id=project_id, chapter_no=chapter_no, data=data)
+    except Exception:
+        session.rollback()
+        raise
+    session.refresh(draft)
     return data
 
 
@@ -679,6 +902,31 @@ def update_chapter_plan(
     return plan
 
 
+def _build_manual_draft(
+    session: Session,
+    project_id: int,
+    chapter_no: int,
+    title: str,
+    content: str,
+    summary: str = "",
+) -> tuple[Draft, bool]:
+    _get_project(session, project_id)
+    last = session.exec(
+        select(Draft)
+        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+        .order_by(Draft.version.desc())
+    ).first()
+    return Draft(
+        project_id=project_id,
+        chapter_no=chapter_no,
+        title=title or (last.title if last else f"第{chapter_no}章"),
+        content=content,
+        summary=summary or _manual_summary(content),
+        word_count=count_cjk_words(content),
+        version=(last.version + 1) if last else 1,
+    ), last is not None
+
+
 def save_manual_draft_only(
     session: Session,
     project_id: int,
@@ -687,21 +935,7 @@ def save_manual_draft_only(
     content: str,
     summary: str = "",
 ) -> Draft:
-    _get_project(session, project_id)
-    last = session.exec(
-        select(Draft)
-        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
-        .order_by(Draft.version.desc())
-    ).first()
-    draft = Draft(
-        project_id=project_id,
-        chapter_no=chapter_no,
-        title=title or (last.title if last else f"第{chapter_no}章"),
-        content=content,
-        summary=summary or _manual_summary(content),
-        word_count=count_cjk_words(content),
-        version=(last.version + 1) if last else 1,
-    )
+    draft, _ = _build_manual_draft(session, project_id, chapter_no, title, content, summary)
     session.add(draft)
     session.commit()
     session.refresh(draft)
@@ -716,25 +950,34 @@ async def save_manual_draft(
     content: str,
     summary: str = "",
 ) -> Draft:
-    draft = save_manual_draft_only(session, project_id, chapter_no, title, content, summary)
-    await extract_draft_memory(session, project_id, chapter_no, draft)
-    await quality_check(session, project_id, chapter_no, draft.id)
-    session.refresh(draft)
-    return draft
-
-
-async def quality_check(
-    session: Session,
-    project_id: int,
-    chapter_no: int,
-    draft_id: int,
-) -> QualityReport:
-    llm = LLMClient()
     project = _get_project(session, project_id)
-    draft = session.get(Draft, draft_id)
-    if not draft:
-        raise ValueError("Draft not found.")
-    ledger = _ledger_context(session, project_id)
+    draft, replace_chapter = _build_manual_draft(
+        session,
+        project_id,
+        chapter_no,
+        title,
+        content,
+        summary,
+    )
+    extraction_data = await _extract_draft_memory_data(session, project, draft)
+    quality_data = await _quality_check_data(session, project, draft)
+    return _persist_complete_draft(
+        session,
+        draft=draft,
+        extraction_data=extraction_data,
+        quality_data=quality_data,
+        replace_chapter=replace_chapter,
+    )
+
+
+async def _quality_check_data(
+    session: Session,
+    project: WritingProject,
+    draft: Draft,
+) -> Dict[str, Any]:
+    llm = LLMClient()
+    project_id = int(project.id or 0)
+    ledger = _ledger_context(session, project_id, before_chapter=draft.chapter_no + 1)
     originality = await originality_check(session, project, draft)
     market = project_market_reference(session, project_id)
     prompt = f"""请检查章节质量，输出 JSON：
@@ -777,11 +1020,7 @@ async def quality_check(
 标题：{draft.title}
 正文：
 {draft.content[:12000]}"""
-    data = await llm.chat_structured(
-        SYSTEM_WRITER,
-        prompt,
-        schema=QualityCheckSchema,
-        fallback={
+    fallback = {
             "score": 76,
             "dimensions": {
                 "coherence": {"score": 76, "comment": "因果基本自洽，建议人工确认细节。"},
@@ -800,18 +1039,90 @@ async def quality_check(
             "risks": originality.get("risks", []),
             "issues": [],
             "suggestions": ["加强结尾钩子", "补充人物选择的代价"],
-        },
-        temperature=0.2,
-    )
+        }
+    if get_settings().writer_ai_quality_check:
+        data = await llm.chat_structured(
+            SYSTEM_WRITER,
+            prompt,
+            schema=QualityCheckSchema,
+            fallback=fallback,
+            temperature=0.2,
+        )
+        data.setdefault("quality_mode", "api" if llm.available else "demo")
+    else:
+        data = QualityCheckSchema.model_validate(fallback).model_dump()
+        data["quality_mode"] = "local_rules"
+        data["analysis_warnings"] = ["AI 质检已针对当前慢中转关闭；分数来自本地规则与原创相似度检查。"]
     data["originality_check"] = originality
     data["market_reference"] = market
-    report = QualityReport(
+    return data
+
+
+def _quality_report_from_data(
+    project_id: int,
+    chapter_no: int,
+    draft_id: int,
+    data: Dict[str, Any],
+) -> QualityReport:
+    return QualityReport(
         project_id=project_id,
         chapter_no=chapter_no,
         draft_id=draft_id,
         score=_to_int(data.get("score"), 0),
         report_json=json_dumps(data),
     )
+
+
+def _persist_complete_draft(
+    session: Session,
+    *,
+    draft: Draft,
+    extraction_data: Dict[str, Any],
+    quality_data: Dict[str, Any],
+    replace_chapter: bool,
+) -> Draft:
+    """Commit the chapter, mutable memory, and quality report as one unit."""
+    try:
+        session.add(draft)
+        session.flush()
+        if draft.id is None:
+            raise RuntimeError("Draft id was not assigned.")
+        persist_extractions(
+            session,
+            project_id=draft.project_id,
+            chapter_no=draft.chapter_no,
+            data=extraction_data,
+            replace_chapter=replace_chapter,
+            commit=False,
+        )
+        session.add(
+            _quality_report_from_data(
+                draft.project_id,
+                draft.chapter_no,
+                draft.id,
+                quality_data,
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    session.refresh(draft)
+    return draft
+
+
+async def quality_check(
+    session: Session,
+    project_id: int,
+    chapter_no: int,
+    draft_id: int,
+) -> QualityReport:
+    project = _get_project(session, project_id)
+    draft = session.get(Draft, draft_id)
+    if not draft or draft.project_id != project_id or draft.chapter_no != chapter_no:
+        raise ValueError("Draft not found for this project chapter.")
+    data = await _quality_check_data(session, project, draft)
+    report = _quality_report_from_data(project_id, chapter_no, draft_id, data)
     session.add(report)
     session.commit()
     session.refresh(report)
@@ -822,15 +1133,43 @@ async def continuity_audit(session: Session, project_id: int) -> Dict[str, Any]:
     llm = LLMClient()
     project = _get_project(session, project_id)
     drafts = _latest_drafts(session, project_id)
-    characters = session.exec(select(Character).where(Character.project_id == project_id).limit(120)).all()
-    relations = session.exec(select(Relation).where(Relation.project_id == project_id).limit(160)).all()
-    facts = session.exec(select(Fact).where(Fact.project_id == project_id).order_by(Fact.chapter_no, Fact.id).limit(240)).all()
-    clues = session.exec(select(Clue).where(Clue.project_id == project_id).order_by(Clue.introduced_chapter, Clue.id).limit(160)).all()
+    characters = session.exec(select(Character).where(Character.project_id == project_id)).all()
+    all_relations = session.exec(
+        select(Relation)
+        .where(Relation.project_id == project_id)
+        .order_by(Relation.chapter_end.desc(), Relation.id.desc())
+    ).all()
+    all_facts = session.exec(
+        select(Fact)
+        .where(Fact.project_id == project_id)
+        .order_by(Fact.chapter_no.desc(), Fact.id.desc())
+    ).all()
+    all_clues = session.exec(
+        select(Clue)
+        .where(Clue.project_id == project_id)
+        .order_by(Clue.introduced_chapter, Clue.id)
+    ).all()
+    relations = all_relations[:160]
+    active_facts = [item for item in all_facts if item.status == "active"]
+    inactive_facts = [item for item in all_facts if item.status != "active"]
+    facts = _balanced_fact_window(active_facts, 200) + inactive_facts[:40]
+    open_clues = [item for item in all_clues if item.status == "open"]
+    resolved_clues = sorted(
+        (item for item in all_clues if item.status != "open"),
+        key=lambda item: (item.resolved_chapter or 0, item.id or 0),
+        reverse=True,
+    )
+    clues = _balanced_clue_window(open_clues, 120) + resolved_clues[:40]
     structure = project_structure(session, project_id)
+    audit_structure = {
+        "arcs": structure["arcs"],
+        "recent_scenes": structure["scenes"][-120:],
+        "total_scene_count": len(structure["scenes"]),
+    }
     board = project_board(session, project_id)
     character_tasks = character_task_board(session, project_id)
     market = project_market_reference(session, project_id)
-    local = _local_continuity_risks(characters, facts, clues, drafts)
+    local = _local_continuity_risks(characters, all_facts, all_clues, drafts)
     prompt = f"""请做一次长篇小说项目的全局连续性审计，输出 JSON：
 {{
   "score": 0-100,
@@ -859,7 +1198,7 @@ async def continuity_audit(session: Session, project_id: int) -> Dict[str, Any]:
 {project.outline}
 
 故事线与场景：
-{json_dumps(structure)}
+{json_dumps(audit_structure)}
 
 最新章节摘要：
 {json_dumps([{"chapter_no": draft.chapter_no, "title": draft.title, "summary": draft.summary, "word_count": draft.word_count} for draft in drafts[-20:]])}
@@ -897,6 +1236,7 @@ async def continuity_audit(session: Session, project_id: int) -> Dict[str, Any]:
             "next_actions": local["next_actions"],
         },
         temperature=0.2,
+        max_output_tokens=900,
     )
     data["local_checks"] = local
     data["market_reference"] = market
@@ -982,10 +1322,17 @@ def delete_chapter(session: Session, project_id: int, chapter_no: int) -> Dict[s
     scenes = session.exec(
         select(SceneCard).where(SceneCard.project_id == project_id, SceneCard.chapter_no == chapter_no)
     ).all()
+    memory = clear_project_chapter_extractions(session, project_id, chapter_no)
     for item in plans + drafts + reports + scenes:
         session.delete(item)
     session.commit()
-    return {"plans": len(plans), "drafts": len(drafts), "reports": len(reports), "scenes": len(scenes)}
+    return {
+        "plans": len(plans),
+        "drafts": len(drafts),
+        "reports": len(reports),
+        "scenes": len(scenes),
+        **memory,
+    }
 
 
 def delete_project(session: Session, project_id: int) -> Dict[str, int]:
@@ -1026,7 +1373,14 @@ async def continue_writing(
         direction = user_direction
         if user_direction:
             direction = f"{user_direction}\n当前是连续写作的第 {offset + 1}/{count} 章，保持小故事连续推进。"
-        plan = await generate_chapter_plan(session, project_id, chapter_no, direction)
+        plan = session.exec(
+            select(ChapterPlan).where(
+                ChapterPlan.project_id == project_id,
+                ChapterPlan.chapter_no == chapter_no,
+            )
+        ).first()
+        if not plan:
+            plan = await generate_chapter_plan(session, project_id, chapter_no, direction)
         draft = await generate_draft(session, project_id, chapter_no, rewrite=False, user_direction=direction)
         drafts.append(draft)
     return drafts
@@ -1156,7 +1510,7 @@ async def chapter_context_package(
     ).first()
     structure = project_structure(session, project_id)
     board = project_board(session, project_id)
-    character_tasks = character_task_board(session, project_id)
+    character_tasks = character_task_board(session, project_id, before_chapter=chapter_no)
     active_arcs = [
         arc
         for arc in structure["arcs"]
@@ -1165,16 +1519,42 @@ async def chapter_context_package(
     scenes = [
         scene for scene in structure["scenes"] if int(scene.get("chapter_no", 0) or 0) == chapter_no
     ]
-    characters = session.exec(select(Character).where(Character.project_id == project_id).limit(80)).all()
-    relations = session.exec(select(Relation).where(Relation.project_id == project_id).limit(120)).all()
+    characters = [
+        item
+        for item in session.exec(select(Character).where(Character.project_id == project_id).limit(80)).all()
+        if _chapter_marker_before(item.first_seen, chapter_no)
+    ]
+    relations = [
+        item
+        for item in session.exec(select(Relation).where(Relation.project_id == project_id).limit(120)).all()
+        if item.chapter_start is None or item.chapter_start < chapter_no
+    ]
     style = _style_reference(session, project.style_reference_book_id)
     query = f"{project.title} {project.genre} {project.protagonist} {plan.brief if plan else ''} {user_direction}"
     project_hits = search_project_memory(session, project_id, query, limit=10, before_chapter=chapter_no)
-    reference_hits = await MemoryIndex(LLMClient()).search(
-        session,
-        query,
-        book_id=project.style_reference_book_id,
-        limit=5,
+    reference_hits = []
+    if project.style_reference_book_id is not None:
+        reference_hits = await MemoryIndex(LLMClient()).search(
+            session,
+            query,
+            book_id=project.style_reference_book_id,
+            limit=5,
+        )
+    compiled = compile_context(
+        [
+            ContextSection("项目圣经", project.bible, priority=100, max_chars=7000, required=True),
+            ContextSection("全书大纲", project.outline, priority=98, max_chars=7000, required=True),
+            ContextSection("最近章节", _recent_context(session, project_id, chapter_no, limit=3), priority=96, max_chars=5000),
+            ContextSection(
+                "事实与伏笔",
+                _ledger_context(session, project_id, before_chapter=chapter_no),
+                priority=97,
+                max_chars=5000,
+            ),
+            ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=84, max_chars=5000),
+            ContextSection("参考书检索证据", format_evidence_hits(reference_hits, "B"), priority=30, max_chars=3600),
+        ],
+        token_budget=get_settings().writer_context_token_budget,
     )
     return {
         "project": {
@@ -1193,7 +1573,7 @@ async def chapter_context_package(
         "active_arcs": active_arcs,
         "scene_cards": scenes,
         "recent_context": _recent_context(session, project_id, chapter_no, limit=3),
-        "ledger": _ledger_context(session, project_id),
+        "ledger": _ledger_context(session, project_id, before_chapter=chapter_no),
         "characters": [character.model_dump() for character in characters],
         "relations": [relation.model_dump() for relation in relations],
         "style_reference": style,
@@ -1201,6 +1581,7 @@ async def chapter_context_package(
         "project_hits": project_hits,
         "board": board,
         "character_tasks": character_tasks,
+        "compiled_context": compiled,
     }
 
 
@@ -1268,7 +1649,11 @@ def _to_int(value: Any, fallback: int) -> int:
 
 def _manual_summary(content: str) -> str:
     normalized = re.sub(r"\s+", " ", content).strip()
-    return normalized[:260] if normalized else "人工保存章节，暂无摘要。"
+    if not normalized:
+        return "人工保存章节，暂无摘要。"
+    if len(normalized) <= 280:
+        return normalized
+    return f"{normalized[:135].rstrip()} …… {normalized[-135:].lstrip()}"
 
 
 def _latest_drafts(session: Session, project_id: int) -> List[Draft]:
@@ -1313,6 +1698,8 @@ def _local_continuity_risks(
 
     fact_seen: Dict[str, int] = {}
     for fact in facts:
+        if fact.status != "active":
+            continue
         key = re.sub(r"\s+", "", fact.content)
         if not key:
             continue
@@ -1485,16 +1872,225 @@ def _recent_context(session: Session, project_id: int, chapter_no: int, limit: i
     return "\n".join(reversed(lines)) or "暂无前文章节。"
 
 
-def _ledger_context(session: Session, project_id: int) -> str:
+def _ledger_context(
+    session: Session,
+    project_id: int,
+    before_chapter: Optional[int] = None,
+) -> str:
     facts = session.exec(
-        select(Fact).where(Fact.project_id == project_id).order_by(Fact.chapter_no.desc()).limit(30)
+        select(Fact)
+        .where(Fact.project_id == project_id, Fact.status == "active")
+        .order_by(Fact.chapter_no.desc(), Fact.id.desc())
     ).all()
     clues = session.exec(
-        select(Clue).where(Clue.project_id == project_id, Clue.status == "open").limit(20)
+        select(Clue)
+        .where(Clue.project_id == project_id, Clue.status == "open")
+        .order_by(Clue.introduced_chapter, Clue.id)
     ).all()
-    fact_lines = [f"- [{fact.fact_type}] {fact.content}" for fact in facts]
-    clue_lines = [f"- {clue.content} -> {clue.payoff_hint}" for clue in clues]
+    if before_chapter is not None:
+        facts = [
+            item
+            for item in facts
+            if (item.chapter_no is None or item.chapter_no < before_chapter)
+            and (item.valid_from_chapter is None or item.valid_from_chapter < before_chapter)
+            and (item.valid_to_chapter is None or item.valid_to_chapter >= before_chapter)
+        ]
+        clues = [
+            item
+            for item in clues
+            if item.introduced_chapter is None or item.introduced_chapter < before_chapter
+        ]
+    facts = _balanced_fact_window(facts, limit=30)
+    clues = _balanced_clue_window(clues, limit=20)
+    fact_lines = [
+        f"- [第{fact.chapter_no or '?'}章/{fact.fact_type}] {fact.content}"
+        for fact in facts
+    ]
+    clue_lines = [
+        f"- [第{clue.introduced_chapter or '?'}章] {clue.content} -> {clue.payoff_hint or '未设回收方向'}"
+        for clue in clues
+    ]
     return "事实账本：\n" + ("\n".join(fact_lines) or "无") + "\n伏笔账本：\n" + ("\n".join(clue_lines) or "无")
+
+
+def _balanced_fact_window(facts: List[Fact], limit: int) -> List[Fact]:
+    """Keep project-level rules while reserving most of the budget for recent facts."""
+    if limit <= 0:
+        return []
+    global_facts = [item for item in facts if item.chapter_no is None]
+    chapter_facts = [item for item in facts if item.chapter_no is not None]
+    selected = global_facts[: min(8, limit)]
+    selected.extend(chapter_facts[: max(0, limit - len(selected))])
+    return selected[:limit]
+
+
+def _balanced_clue_window(clues: List[Clue], limit: int) -> List[Clue]:
+    """Mix overdue and recent clues so neither end of a long novel disappears."""
+    if limit <= 0 or not clues:
+        return []
+    ordered = sorted(
+        clues,
+        key=lambda item: (item.introduced_chapter is not None, item.introduced_chapter or 0, item.id or 0),
+    )
+    old_budget = min(len(ordered), max(1, limit // 2))
+    candidates = ordered[:old_budget] + list(reversed(ordered[-(limit - old_budget) :]))
+    selected: List[Clue] = []
+    seen = set()
+    for item in candidates:
+        key = item.id if item.id is not None else (item.introduced_chapter, item.content)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _chapter_marker_before(value: Any, chapter_no: int) -> bool:
+    if value is None or not str(value).strip():
+        return True
+    try:
+        return int(str(value).strip()) < chapter_no
+    except ValueError:
+        return True
+
+
+def _demo_stage(chapter_no: int) -> Dict[str, str]:
+    """把长篇拆成可循环的阶段性节拍，让演示模式 100 章也能看出推进。"""
+    stages = [
+        {"name": "立旗", "goal": "建立目标与压力", "obstacle": "信息差和第一次围堵", "turn": "得到关键线索", "hook": "更大势力入场"},
+        {"name": "试探", "goal": "试探敌我边界", "obstacle": "盟友隐瞒与敌人示好", "turn": "识破一次假象", "hook": "内部出现裂痕"},
+        {"name": "升级", "goal": "争夺关键资源", "obstacle": "强敌压制与资源枯竭", "turn": "完成一次小胜", "hook": "代价开始显现"},
+        {"name": "反噬", "goal": "消化胜利代价", "obstacle": "反噬与旧友背叛", "turn": "重新确认真正盟友", "hook": "旧账被揭开"},
+        {"name": "对决", "goal": "正面硬刚敌方核心", "obstacle": "人数与信息双重劣势", "turn": "逼出敌方底牌", "hook": "更大阴谋浮现"},
+        {"name": "重构", "goal": "重组阵营与目标", "obstacle": "信任危机与路线分歧", "turn": "确立新秩序雏形", "hook": "终局倒计时开启"},
+    ]
+    return stages[(max(1, chapter_no) - 1) % len(stages)]
+
+
+def _demo_cast(project: WritingProject) -> Dict[str, str]:
+    hero = (project.protagonist or "").strip() or "林澈"
+    return {
+        "hero": hero,
+        "ally": "许晚",
+        "fixer": "沈鸦",
+        "cop": "陈锋",
+        "boss": "周凛",
+        "villain": "玉散人",
+        "blade": "血散人",
+        "shadow": "阴散人",
+        "token": "星图铜钱",
+    }
+
+
+def _demo_chapter_plan_fallback(
+    project: WritingProject,
+    chapter_no: int,
+    user_direction: str = "",
+) -> Dict[str, Any]:
+    cast = _demo_cast(project)
+    stage = _demo_stage(chapter_no)
+    unit = (chapter_no - 1) // 10 + 1
+    title = f"第{chapter_no}章 {stage['name']}·第{unit}卷"
+    hero = cast["hero"]
+    return {
+        "title": title,
+        "arc": f"第{unit}卷 / {stage['name']}阶段",
+        "brief": (
+            f"{hero}在第{chapter_no}章进入「{stage['name']}」阶段，目标是{stage['goal']}。"
+            f"本章主要阻碍是{stage['obstacle']}，中段发生{stage['turn']}，结尾以{stage['hook']}收束。"
+            f"{('用户方向：' + user_direction[:120]) if user_direction else ''}"
+        ),
+        "detailed": (
+            f"场景一：{hero}与{cast['ally']}确认本章目标——{stage['goal']}。"
+            f"场景二：{cast['cop']}或{cast['boss']}制造阻碍——{stage['obstacle']}，{cast['fixer']}提供灰市情报。"
+            f"场景三：{cast['blade']}/{cast['shadow']}/{cast['villain']}一线施压，{hero}依靠{cast['token']}完成{stage['turn']}，"
+            f"并以{stage['hook']}钩住下一章。"
+        ),
+        "scenes": [
+            {
+                "title": f"{stage['name']}开场",
+                "pov": hero,
+                "location": "旧街/巡夜司边界",
+                "goal": stage["goal"],
+                "obstacle": stage["obstacle"],
+                "conflict": f"{hero}与对手围绕{cast['token']}发生冲突",
+                "turn": stage["turn"],
+                "hook": stage["hook"],
+            }
+        ],
+    }
+
+
+def _demo_draft_fallback(
+    project: WritingProject,
+    plan: ChapterPlan,
+    chapter_no: int,
+    user_direction: str = "",
+    recent: str = "",
+    ledger: str = "",
+) -> Dict[str, Any]:
+    cast = _demo_cast(project)
+    stage = _demo_stage(chapter_no)
+    unit = (chapter_no - 1) // 10 + 1
+    hero = cast["hero"]
+    title = plan.title or f"第{chapter_no}章 {stage['name']}·第{unit}卷"
+    prev_hint = "前文的压力还没散尽" if "暂无" in (recent or "") else "承接上一章留下的问题"
+    direction_line = f"他心里反复掂量着：{user_direction[:80]}。" if user_direction.strip() else ""
+    content = (
+        f"第{chapter_no}章的雨还没停，{hero}把{cast['token']}握得更紧。{prev_hint}，"
+        f"他知道自己已经走到「{stage['name']}」阶段：{stage['goal']}。\n\n"
+        f"{cast['ally']}在巷口等他，声音压得很低：“巡夜司那边，{cast['cop']}和{cast['boss']}不是一条心。"
+        f"你要是还想保旧街，就别再单独行动。”{hero}点头，却没有把全部计划说完。"
+        f"{direction_line}\n\n"
+        f"灰市里，{cast['fixer']}甩来一份残缺名单：“{cast['villain']}的人已经进城，{cast['blade']}负责撕口子，"
+        f"{cast['shadow']}负责抹痕迹。你们要的不是赢一场，是别在这一章把命交代了。”"
+        f"话音未落，外面便响起刀鞘摩擦声——{stage['obstacle']}来了。\n\n"
+        f"{hero}被迫应战。他不再硬刚全部敌手，而是借{cast['token']}的星光撕开一条生路，"
+        f"完成了本章的关键转折：{stage['turn']}。可就在所有人以为压力暂缓时，"
+        f"远处传来更冷的消息——{stage['hook']}。\n\n"
+        f"章末，{hero}回头看了一眼旧街的灯火。他明白第{chapter_no}章只是长线里的一环："
+        f"盟友、刀口与阴谋都还在加码，下一章不会更轻松。"
+    )
+    return {
+        "title": title,
+        "content": content,
+        "summary": (
+            f"第{chapter_no}章（{stage['name']}）：{hero}以{stage['goal']}为目标，"
+            f"遭遇{stage['obstacle']}，完成{stage['turn']}，并以{stage['hook']}收尾。"
+        ),
+        "characters": [
+            {"name": hero, "role": "主角", "motivation": stage["goal"], "state": f"完成第{chapter_no}章转折，压力未解除"},
+            {"name": cast["ally"], "role": "盟友", "motivation": "保护旧街与主角", "state": "继续跟随但不完全知情"},
+            {"name": cast["fixer"], "role": "灰市掮客", "motivation": "交易情报与自保", "state": "提供关键名单"},
+            {"name": cast["villain"], "role": "血魇门核心", "motivation": "夺取铜钱与城池控制权", "state": "持续施压"},
+        ],
+        "relations": [
+            {"source": hero, "target": cast["ally"], "type": "协作", "evidence": f"第{chapter_no}章共同行动"},
+            {"source": cast["villain"], "target": cast["blade"], "type": "同门/师承", "evidence": "血魇门指挥链"},
+            {"source": cast["villain"], "target": cast["shadow"], "type": "同门/师承", "evidence": "血魇门指挥链"},
+            {"source": hero, "target": cast["villain"], "type": "冲突", "evidence": f"第{chapter_no}章对峙"},
+        ],
+        "facts": [
+            {
+                "type": "剧情推进",
+                "content": f"第{chapter_no}章进入{stage['name']}阶段，目标为{stage['goal']}",
+                "evidence": title,
+            },
+            {
+                "type": "道具",
+                "content": f"{hero}继续持有并使用{cast['token']}",
+                "evidence": f"第{chapter_no}章正文",
+            },
+        ],
+        "clues": [
+            {
+                "content": f"{stage['hook']}",
+                "payoff_hint": f"将在后续第{chapter_no + 1}-{chapter_no + 3}章推进或回收",
+            }
+        ],
+    }
 
 
 def _format_memory_hits(hits: List[Dict[str, Any]], limit_chars: int = 5000) -> str:

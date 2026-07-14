@@ -32,6 +32,7 @@ def detect_model_context_window(llm: LLMClient) -> int:
         return 8000
 
     context_map = {
+        "gpt-5": 400000,
         "gpt-4o": 128000,
         "gpt-4-turbo": 128000,
         "gpt-4": 8000,

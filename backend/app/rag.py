@@ -1,11 +1,14 @@
+import hashlib
 import math
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, select
 
 from .llm import LLMClient
 from .models import Character, ChapterPlan, Chunk, Clue, Draft, Fact, Relation, WritingProject
+from .retrieval import delete_book_fts, reciprocal_rank_fusion, search_chunks_fts, upsert_chunk_fts
 
 
 _CHROMA_CLIENT: Any = None
@@ -20,11 +23,15 @@ def _get_chroma_client() -> Any:
     _CHROMA_INIT_DONE = True
     try:
         import chromadb  # type: ignore
+        from chromadb.config import Settings as ChromaSettings  # type: ignore
 
         from .config import get_settings
 
         settings = get_settings()
-        _CHROMA_CLIENT = chromadb.PersistentClient(path=str(settings.chroma_dir))
+        _CHROMA_CLIENT = chromadb.PersistentClient(
+            path=str(settings.chroma_dir),
+            settings=ChromaSettings(anonymized_telemetry=False),
+        )
     except Exception:
         _CHROMA_CLIENT = None
     return _CHROMA_CLIENT
@@ -41,11 +48,17 @@ class MemoryIndex:
         embeddings = await self.llm.embed([chunk.content for chunk in chunks])
         for chunk, embedding in zip(chunks, embeddings):
             chunk.embedding_id = f"book-{chunk.book_id}-chunk-{chunk.id or chunk.chunk_index}"
+            chunk.content_sha256 = hashlib.sha256((chunk.content or "").encode("utf-8")).hexdigest()
+            chunk.embedding_backend = self.llm.embedding_backend
             session.add(chunk)
+        session.commit()
+        upsert_chunk_fts(session, chunks)
+        # FTS writes start their own SQLite transaction. Progress updates and
+        # other workers use separate sessions, so do not retain that write lock.
         session.commit()
         if self.chroma:
             try:
-                collection = self.chroma.get_or_create_collection("booker_memory")
+                collection = self.chroma.get_or_create_collection(self.llm.embedding_collection_name)
                 collection.upsert(
                     ids=[chunk.embedding_id for chunk in chunks],
                     documents=[chunk.content for chunk in chunks],
@@ -54,6 +67,7 @@ class MemoryIndex:
                             "book_id": chunk.book_id,
                             "chapter_id": chunk.chapter_id or 0,
                             "chunk_index": chunk.chunk_index,
+                            "chunk_id": chunk.id or 0,
                         }
                         for chunk in chunks
                     ],
@@ -62,13 +76,15 @@ class MemoryIndex:
             except Exception:
                 pass
 
-    async def delete_book(self, book_id: int) -> None:
-        if not self.chroma:
-            return
-        try:
-            self.chroma.get_or_create_collection("booker_memory").delete(where={"book_id": book_id})
-        except Exception:
-            pass
+    async def delete_book(self, book_id: int, session: Optional[Session] = None) -> None:
+        if session is not None:
+            delete_book_fts(session, book_id)
+        if self.chroma:
+            for collection_name in {"booker_memory", self.llm.embedding_collection_name}:
+                try:
+                    self.chroma.get_or_create_collection(collection_name).delete(where={"book_id": book_id})
+                except Exception:
+                    continue
 
     async def search(
         self,
@@ -78,26 +94,59 @@ class MemoryIndex:
         project_id: Optional[int] = None,
         limit: int = 8,
     ) -> List[Dict[str, Any]]:
-        if project_id and not book_id:
+        if project_id is not None and book_id is not None:
+            raise ValueError("Choose either book_id or project_id for memory search, not both.")
+        if project_id is not None:
             return search_project_memory(session, project_id, query, limit=limit)
+        # An unscoped search can leak text from unrelated uploads into a writing
+        # project. Callers must opt in to one source book explicitly.
+        if book_id is None:
+            return []
 
+        bm25_results = search_chunks_fts(session, query, book_id=book_id, limit=max(limit * 2, 12))
+        semantic_results: List[Dict[str, Any]] = []
         if self.chroma:
             try:
                 query_embedding = (await self.llm.embed([query]))[0]
                 where = {"book_id": book_id} if book_id else None
-                results = self.chroma.get_or_create_collection("booker_memory").query(
+                results = self.chroma.get_or_create_collection(self.llm.embedding_collection_name).query(
                     query_embeddings=[query_embedding],
-                    n_results=limit,
+                    n_results=max(limit * 2, 12),
                     where=where,
+                    include=["documents", "metadatas", "distances"],
                 )
                 documents = results.get("documents", [[]])[0]
                 metadatas = results.get("metadatas", [[]])[0]
-                return [
-                    {"content": doc, "metadata": str(meta)}
-                    for doc, meta in zip(documents, metadatas)
-                ]
+                distances = results.get("distances", [[]])[0]
+                for index, (doc, meta) in enumerate(zip(documents, metadatas)):
+                    metadata = meta if isinstance(meta, dict) else {}
+                    distance = float(distances[index]) if index < len(distances) else 1.0
+                    semantic_results.append(
+                        {
+                            "content": doc,
+                            "chunk_id": metadata.get("chunk_id"),
+                            "book_id": metadata.get("book_id", book_id),
+                            "chapter_id": metadata.get("chapter_id"),
+                            "score": 1.0 / (1.0 + max(0.0, distance)),
+                            "retrieval": "semantic",
+                            "metadata": metadata,
+                        }
+                    )
             except Exception:
                 pass
+
+        if bm25_results or semantic_results:
+            merged = reciprocal_rank_fusion(semantic_results, bm25_results, limit=limit)
+            for item in merged:
+                item.setdefault(
+                    "citation",
+                    {
+                        "book_id": item.get("book_id", book_id),
+                        "chapter_id": item.get("chapter_id"),
+                        "chunk_id": item.get("chunk_id"),
+                    },
+                )
+            return merged
 
         statement = select(Chunk)
         if book_id:
@@ -111,7 +160,12 @@ class MemoryIndex:
             scored.append((overlap / length_penalty, chunk))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [
-            {"content": chunk.content[:1200], "metadata": f"book={chunk.book_id}, chapter={chunk.chapter_id}"}
+            {
+                "content": chunk.content[:1200],
+                "metadata": {"book_id": chunk.book_id, "chapter_id": chunk.chapter_id},
+                "citation": {"book_id": chunk.book_id, "chapter_id": chunk.chapter_id, "chunk_id": chunk.id},
+                "retrieval": "lexical",
+            }
             for score, chunk in scored[:limit]
             if score > 0
         ]
@@ -139,13 +193,13 @@ def search_project_memory(
     _add_draft_candidates(session, project_id, candidates, before_chapter)
     _add_fact_candidates(session, project_id, candidates, before_chapter)
     _add_clue_candidates(session, project_id, candidates, before_chapter)
-    _add_character_candidates(session, project_id, candidates)
-    _add_relation_candidates(session, project_id, candidates)
+    _add_character_candidates(session, project_id, candidates, before_chapter)
+    _add_relation_candidates(session, project_id, candidates, before_chapter)
 
-    scored: List[Dict[str, Any]] = []
     normalized_query = _normalize(query)
-    for candidate in candidates:
-        score = _score(candidate["search_text"], query_tokens, normalized_query)
+    scored: List[Dict[str, Any]] = []
+    candidate_scores = _bm25_candidate_scores(candidates, query_tokens, normalized_query)
+    for candidate, score in zip(candidates, candidate_scores):
         if score <= 0:
             continue
         payload = {
@@ -295,9 +349,16 @@ def _add_clue_candidates(
         )
 
 
-def _add_character_candidates(session: Session, project_id: int, candidates: List[Dict[str, Any]]) -> None:
+def _add_character_candidates(
+    session: Session,
+    project_id: int,
+    candidates: List[Dict[str, Any]],
+    before_chapter: Optional[int],
+) -> None:
     characters = session.exec(select(Character).where(Character.project_id == project_id)).all()
     for character in characters:
+        if before_chapter is not None and not _marker_before(character.first_seen, before_chapter):
+            continue
         content = "\n".join(
             [
                 f"人物：{character.name}",
@@ -318,9 +379,16 @@ def _add_character_candidates(session: Session, project_id: int, candidates: Lis
         )
 
 
-def _add_relation_candidates(session: Session, project_id: int, candidates: List[Dict[str, Any]]) -> None:
+def _add_relation_candidates(
+    session: Session,
+    project_id: int,
+    candidates: List[Dict[str, Any]],
+    before_chapter: Optional[int],
+) -> None:
     relations = session.exec(select(Relation).where(Relation.project_id == project_id)).all()
     for relation in relations:
+        if before_chapter is not None and relation.chapter_start is not None and relation.chapter_start >= before_chapter:
+            continue
         content = f"{relation.source_name} --{relation.relation_type}-- {relation.target_name}"
         if relation.evidence:
             content += f"\n证据：{relation.evidence}"
@@ -333,6 +401,15 @@ def _add_relation_candidates(session: Session, project_id: int, candidates: List
                 "source_id": relation.id,
             }
         )
+
+
+def _marker_before(value: str, chapter_no: int) -> bool:
+    if not str(value or "").strip():
+        return True
+    try:
+        return int(str(value).strip()) < chapter_no
+    except ValueError:
+        return True
 
 
 def _latest_project_drafts(session: Session, project_id: int) -> List[Draft]:
@@ -357,6 +434,41 @@ def _score(text: str, query_tokens: set, normalized_query: str) -> float:
     if normalized_query and normalized_query in normalized_text:
         score += 2.0
     return score / math.log(len(normalized_text) + 30)
+
+
+def _bm25_candidate_scores(
+    candidates: List[Dict[str, Any]],
+    query_tokens: set,
+    normalized_query: str,
+) -> List[float]:
+    documents = [list(_search_tokens(str(item.get("search_text") or ""))) for item in candidates]
+    if not documents:
+        return []
+    document_frequency: Counter[str] = Counter()
+    for document in documents:
+        document_frequency.update(set(document).intersection(query_tokens))
+    average_length = sum(len(document) for document in documents) / max(1, len(documents))
+    total = len(documents)
+    scores: List[float] = []
+    for candidate, document in zip(candidates, documents):
+        frequencies = Counter(document)
+        length = max(1, len(document))
+        score = 0.0
+        for token in query_tokens:
+            frequency = frequencies.get(token, 0)
+            if not frequency:
+                continue
+            frequency_docs = document_frequency.get(token, 0)
+            inverse = math.log(1 + (total - frequency_docs + 0.5) / (frequency_docs + 0.5))
+            denominator = frequency + 1.2 * (1 - 0.75 + 0.75 * length / max(1.0, average_length))
+            score += inverse * (frequency * 2.2 / denominator)
+        normalized_text = _normalize(str(candidate.get("search_text") or ""))
+        if normalized_query and normalized_query in normalized_text:
+            score += 2.5
+        if candidate.get("kind") in {"fact", "clue", "character", "relation"}:
+            score *= 1.12
+        scores.append(score)
+    return scores
 
 
 def _search_tokens(text: str) -> set:

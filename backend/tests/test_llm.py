@@ -1,6 +1,7 @@
+import httpx
 import pytest
 
-from backend.app.llm import LLMClient
+from backend.app.llm import ENDPOINT_FALLBACK_STATUSES, LLMClient, is_retryable_llm_error
 from backend.app.schemas import QualityCheckSchema
 
 
@@ -60,3 +61,86 @@ def test_coerce_with_schema_recovers_from_malformed_data():
     assert result["score"] == 60
     assert result["suggestions"] == ["占位建议"]
 
+
+def test_compatible_endpoint_candidates_cover_root_and_v1():
+    client = LLMClient()
+    client.settings.openai_base_url = "https://relay.example"
+    assert client._endpoint_candidates("responses") == [
+        "https://relay.example/responses",
+        "https://relay.example/v1/responses",
+    ]
+    client.settings.openai_base_url = "https://relay.example/v1/chat/completions"
+    assert client._endpoint_candidates("responses") == ["https://relay.example/v1/responses"]
+
+
+def test_response_parsers_accept_both_openai_wire_shapes():
+    response_text = LLMClient._responses_text(
+        {"output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}
+    )
+    chat_text = LLMClient._chat_completion_text(
+        {"choices": [{"message": {"content": [{"type": "text", "text": "OK"}]}}]}
+    )
+    assert response_text == "OK"
+    assert chat_text == "OK"
+
+
+def test_stream_parser_joins_sse_delta_content():
+    body = "\n".join(
+        [
+            'data: {"choices":[{"delta":{"content":"前半"}}]}',
+            'data: {"choices":[{"delta":{"content":"后半"}}]}',
+            "data: [DONE]",
+        ]
+    )
+    assert LLMClient._chat_completion_stream_text(body) == "前半后半"
+
+
+def test_auth_headers_cover_common_relay_modes():
+    client = LLMClient()
+    client.settings.openai_api_key = "test-secret"
+
+    client.settings.auth_mode = "bearer"
+    assert client._auth_headers()["Authorization"] == "Bearer test-secret"
+
+    client.settings.auth_mode = "api_key"
+    assert client._auth_headers()["api-key"] == "test-secret"
+
+    client.settings.auth_mode = "x_api_key"
+    assert client._auth_headers()["x-api-key"] == "test-secret"
+
+    client.settings.auth_mode = "both"
+    headers = client._auth_headers()
+    assert {"Authorization", "api-key", "x-api-key"} <= headers.keys()
+
+
+def test_endpoint_fallback_statuses_include_transient_gateway_errors():
+    assert {408, 424, 429, 500, 502, 503, 504, 520, 524, 527} <= ENDPOINT_FALLBACK_STATUSES
+
+
+def test_read_timeout_is_not_retried_to_avoid_duplicate_generation():
+    request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
+    assert not is_retryable_llm_error(httpx.ReadTimeout("slow", request=request))
+
+
+def test_remote_protocol_error_is_retryable_for_unstable_relays():
+    assert is_retryable_llm_error(httpx.RemoteProtocolError("incomplete response"))
+
+
+@pytest.mark.asyncio
+async def test_chat_applies_configured_and_task_output_limits(monkeypatch):
+    monkeypatch.setattr(LLMClient, "available", property(lambda _self: True))
+    client = LLMClient()
+    client.settings.openai_api_key = "test-secret"
+    client.settings.wire_api = "chat_completions"
+    client.settings.llm_max_output_tokens = 3200
+    captured = {}
+
+    async def fake_post(payload):
+        captured.update(payload)
+        return "OK"
+
+    monkeypatch.setattr(client, "_post_chat", fake_post)
+    result = await client.chat("system", "user", max_output_tokens=1800)
+
+    assert result == "OK"
+    assert captured["max_completion_tokens"] == 1800

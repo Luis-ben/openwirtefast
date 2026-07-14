@@ -18,6 +18,13 @@ class SourceBook(SQLModel, table=True):
     chapter_count: int = 0
     summary: str = ""
     style_profile_json: str = "{}"
+    content_sha256: str = Field(default="", index=True)
+    duplicate_of_id: Optional[int] = Field(default=None, index=True)
+    provenance_json: str = "{}"
+    analysis_version: str = ""
+    analysis_mode: str = ""
+    llm_mode: str = ""
+    analyzed_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
 
@@ -159,6 +166,8 @@ class Chunk(SQLModel, table=True):
     content: str
     summary: str = ""
     embedding_id: str = Field(default="", index=True)
+    content_sha256: str = Field(default="", index=True)
+    embedding_backend: str = ""
 
 
 class Character(SQLModel, table=True):
@@ -171,6 +180,10 @@ class Character(SQLModel, table=True):
     state: str = ""
     first_seen: str = ""
     notes: str = ""
+    canonical_name: str = ""
+    aliases_json: str = "[]"
+    confidence: float = 0.0
+    evidence_json: str = "[]"
 
 
 class Relation(SQLModel, table=True):
@@ -181,6 +194,10 @@ class Relation(SQLModel, table=True):
     target_name: str
     relation_type: str
     evidence: str = ""
+    confidence: float = 0.0
+    chapter_start: Optional[int] = Field(default=None, index=True)
+    chapter_end: Optional[int] = Field(default=None, index=True)
+    provenance_json: str = "{}"
 
 
 class Fact(SQLModel, table=True):
@@ -192,6 +209,10 @@ class Fact(SQLModel, table=True):
     content: str
     status: str = "active"
     evidence: str = ""
+    confidence: float = 0.0
+    valid_from_chapter: Optional[int] = Field(default=None, index=True)
+    valid_to_chapter: Optional[int] = Field(default=None, index=True)
+    provenance_json: str = "{}"
     created_at: datetime = Field(default_factory=now_utc)
 
 
@@ -204,11 +225,21 @@ class Clue(SQLModel, table=True):
     content: str
     status: str = "open"
     payoff_hint: str = ""
+    confidence: float = 0.0
+    evidence_json: str = "[]"
+    provenance_json: str = "{}"
 
 
 class TrendSnapshot(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     source: str
+    platform: str = Field(default="", index=True)
+    channel: str = Field(default="", index=True)
+    data_kind: str = Field(default="live", index=True)
+    status: str = Field(default="ok", index=True)
+    item_count: int = 0
+    parser_version: str = ""
+    provenance_json: str = "{}"
     captured_at: datetime = Field(default_factory=now_utc)
     raw_json: str = "[]"
     analysis_json: str = "{}"
@@ -308,6 +339,15 @@ class Job(SQLModel, table=True):
     progress: int = 0
     message: str = ""
     result_json: str = "{}"
+    payload_json: str = "{}"
+    checkpoint_json: str = "{}"
     error: str = ""
+    attempts: int = 0
+    max_attempts: int = 2
+    cancel_requested: bool = False
+    resumable: bool = True
+    worker_id: str = ""
+    heartbeat_at: Optional[datetime] = None
+    next_run_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)

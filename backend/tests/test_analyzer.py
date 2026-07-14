@@ -4,6 +4,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from backend.app import analyzer
+from backend.app.analyzer_helpers import detect_model_context_window
 from backend.app.analyzer import (
     AnalysisPlan,
     balanced_excerpt,
@@ -11,10 +12,14 @@ from backend.app.analyzer import (
     build_book_report_prompt,
     build_long_context_book_prompt,
     heuristic_chunk_analysis,
+    normalize_chapter_card,
+    persist_extractions,
+    single_chunk_chapter_card,
 )
 from backend.app.models import (
     BookAnalysisReport,
     CharacterLedger,
+    Character,
     Chapter,
     ChapterAnalysis,
     Chunk,
@@ -24,8 +29,82 @@ from backend.app.models import (
     StoryUnitAnalysis,
     StyleProfile,
     VolumeAnalysis,
+    WritingProject,
 )
 from backend.app.utils import safe_json_loads
+
+
+def test_gpt5_family_uses_long_context_budget():
+    class Settings:
+        chat_model = "gpt-5.6"
+
+    class Client:
+        settings = Settings()
+
+    assert detect_model_context_window(Client()) == 400000
+
+
+def test_project_character_state_tracks_latest_chapter():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="状态更新")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+
+        persist_extractions(
+            session,
+            project_id=project.id,
+            chapter_no=1,
+            data={"characters": [{"name": "陆烬", "state": "夺骨死局中的重伤状态"}]},
+        )
+        persist_extractions(
+            session,
+            project_id=project.id,
+            chapter_no=2,
+            data={"characters": [{"name": "陆烬", "state": "逃亡"}]},
+        )
+        character = session.exec(
+            select(Character).where(Character.project_id == project.id, Character.name == "陆烬")
+        ).one()
+
+    assert character.state == "逃亡"
+
+
+def test_gpt5_plan_limits_single_pass_output_complexity():
+    class Settings:
+        chat_model = "gpt-5.6"
+
+    class Client:
+        settings = Settings()
+
+    short_book = [
+        Chapter(book_id=1, chapter_index=index, title=str(index), content="短章内容" * 20)
+        for index in range(1, 3)
+    ]
+    many_chapters = [
+        Chapter(book_id=1, chapter_index=index, title=str(index), content="短章内容" * 20)
+        for index in range(1, 9)
+    ]
+
+    assert build_analysis_plan(short_book, llm=Client()).mode == "long_context"
+    plan = build_analysis_plan(many_chapters, llm=Client())
+    assert plan.mode == "layered"
+    assert "结构化输出" in plan.reason
+
+
+def test_long_context_timeout_is_safe_to_downgrade():
+    import httpx
+    from tenacity import RetryError
+
+    request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
+    assert analyzer._should_fallback_from_long_context(httpx.ReadTimeout("slow", request=request))
+    response = httpx.Response(524, request=request)
+    assert analyzer._should_fallback_from_long_context(
+        httpx.HTTPStatusError("gateway timeout", request=request, response=response)
+    )
+    assert not analyzer._should_fallback_from_long_context(ValueError("invalid local schema"))
 
 
 def test_analysis_plan_auto_selects_layered_for_long_books():
@@ -163,6 +242,85 @@ def test_heuristic_chunk_analysis_extracts_clean_logic_entities():
 
     # 验证不包含错误提取的词
     assert not {'低声', '皮笑脸', '通玄界都'}.intersection(names)
+
+
+def test_single_chunk_card_normalizes_new_schema_for_legacy_reducers():
+    chapter = Chapter(book_id=1, chapter_index=1, title="暗门", content="林澈推开暗门。")
+    chunk = {
+        "summary": "林澈找到暗门并决定进入。",
+        "scene_analysis": {"goal": "进入暗门", "conflict": "巡夜司逼近", "outcome": "暗门开启"},
+        "causal_chain": [{"cause": "铜钱发光", "effect": "暗门出现"}],
+        "characters": [{"name": "林澈", "state_after": "主动调查"}],
+        "hooks_payoffs": [{"content": "门后脚步声", "status": "新设置"}],
+        "writing_craft": {"pacing": "紧凑"},
+    }
+
+    promoted = single_chunk_chapter_card(chapter, chunk)
+    normalized = normalize_chapter_card(chapter, promoted, [chunk])
+
+    assert normalized["summary"] == chunk["summary"]
+    assert normalized["beat_sequence"][0]["goal"] == "进入暗门"
+    assert normalized["logic_chain"][0]["effect"] == "暗门出现"
+    assert normalized["character_moves"][0]["name"] == "林澈"
+    assert normalized["open_clues"][0]["content"] == "门后脚步声"
+
+
+@pytest.mark.asyncio
+async def test_finalize_layered_analysis_reuses_committed_checkpoint(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        book = SourceBook(title="Checkpoint", filename="checkpoint.txt", file_path="checkpoint.txt", status="parsed")
+        session.add(book)
+        session.commit()
+        session.refresh(book)
+        chapter = Chapter(
+            book_id=book.id,
+            chapter_index=1,
+            title="暗门",
+            content="林澈发现暗门。",
+            summary="摘要：林澈根据铜钱找到暗门。\n因果逻辑：铜钱发热推动调查。",
+            word_count=9,
+        )
+        session.add(chapter)
+        session.commit()
+        session.refresh(chapter)
+        book_id = book.id
+
+    @contextmanager
+    def session_factory():
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setattr(analyzer, "session_for_analysis", session_factory)
+
+    class DummyMemory:
+        def __init__(self, _llm=None):
+            pass
+
+        async def add_chunks(self, session, chunks):
+            for chunk in chunks:
+                chunk.embedding_id = f"checkpoint-{chunk.chunk_index}"
+                session.add(chunk)
+            session.commit()
+
+    monkeypatch.setattr(analyzer, "MemoryIndex", DummyMemory)
+    result = await analyzer.finalize_layered_from_checkpoint(
+        book_id,
+        lambda _value, _message: None,
+        mode="layered",
+        depth="standard",
+    )
+
+    with Session(engine) as session:
+        book = session.get(SourceBook, book_id)
+        chunks = session.exec(select(Chunk).where(Chunk.book_id == book_id)).all()
+    assert result is not None
+    assert book.status == "analyzed"
+    assert len(chunks) == 1
+    assert "resume_from_chapter_checkpoint" in result["degraded_stages"]
+    assert "rag_local_rebuild" in result["degraded_stages"]
+    assert "检查点恢复" in result["analysis_strategy"]["reason"]
 
 
 @pytest.mark.asyncio

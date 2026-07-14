@@ -4,7 +4,8 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 Write-Host "Running backend tests..." -ForegroundColor Cyan
-& ".\.venv\Scripts\python.exe" -m pytest ".\backend\tests"
+$pytestTemp = Join-Path $root ".pytest-runtime\check-$PID"
+& ".\.venv\Scripts\python.exe" -m pytest ".\backend\tests" --basetemp $pytestTemp
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Backend tests failed!" -ForegroundColor Red
     exit $LASTEXITCODE

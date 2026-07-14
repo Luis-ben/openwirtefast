@@ -7,12 +7,16 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from bs4 import BeautifulSoup
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from .config import get_settings
 from .models import TrendSnapshot
 from .schemas import TrendItem
+from .trend_adapters import parse_with_adapter
 from .utils import json_dumps, safe_json_loads, top_keywords
+
+
+PARSER_VERSION = "rank-adapter-v2"
 
 
 TREND_SOURCES: Dict[str, Dict[str, str]] = {
@@ -176,30 +180,98 @@ async def fetch_qidian_newsign() -> List[TrendItem]:
     return items
 
 
-async def fetch_rank_metadata(source: str = "qidian_newsign", url: Optional[str] = None) -> List[TrendItem]:
+async def fetch_rank_metadata(
+    source: str = "qidian_newsign",
+    url: Optional[str] = None,
+    dynamic: bool = True,
+) -> List[TrendItem]:
+    items, _ = await fetch_rank_metadata_with_meta(source, url, dynamic=dynamic)
+    return items
+
+
+async def fetch_rank_metadata_with_meta(
+    source: str = "qidian_newsign",
+    url: Optional[str] = None,
+    dynamic: bool = True,
+) -> tuple[List[TrendItem], Dict[str, Any]]:
     source_url = url or _default_rank_url(source)
+    settings = get_settings()
     headers = {
         "User-Agent": "Mozilla/5.0 BookerAI/1.0 metadata research",
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
+    html = ""
+    fetch_method = "httpx"
+    async with httpx.AsyncClient(
+        timeout=settings.trend_request_timeout_seconds,
+        follow_redirects=True,
+        headers=headers,
+    ) as client:
         response = await client.get(source_url)
         response.raise_for_status()
         html = response.text
-    if "qidian.com" in source_url:
-        items = parse_qidian_rank(html, source_url)
-    else:
-        items = parse_generic_rank(html, source_url)
+    items = _parse_source_html(source, source_url, html)
+    if not items and dynamic and settings.trend_dynamic_enabled:
+        dynamic_html = await _fetch_dynamic_html(source_url)
+        if dynamic_html:
+            fetch_method = "dynamic"
+            html = dynamic_html
+            items = _parse_source_html(source, source_url, html)
     if not items:
         raise RuntimeError("未能解析到公开榜单元数据，可使用 CSV 或手动样本导入。")
     _stamp_items(items, source, source_url)
+    archive_path = _archive_trend_html(source, source_url, html) if settings.trend_archive_raw else ""
+    return items, {
+        "url": source_url,
+        "fetch_method": fetch_method,
+        "parser_version": PARSER_VERSION,
+        "archive_path": archive_path,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _parse_source_html(source: str, source_url: str, html: str) -> List[TrendItem]:
+    if "qidian.com" in source_url:
+        items = parse_qidian_rank(html, source_url)
+    else:
+        items = parse_with_adapter(source, html, source_url)
+        if not items:
+            items = parse_generic_rank(html, source_url)
     return items
+
+
+async def _fetch_dynamic_html(url: str) -> str:
+    try:
+        from crawl4ai import AsyncWebCrawler  # type: ignore
+
+        async with AsyncWebCrawler() as crawler:
+            result = await crawler.arun(url=url)
+        return str(getattr(result, "html", "") or getattr(result, "raw_html", "") or "")
+    except Exception:
+        return ""
+
+
+def _archive_trend_html(source: str, url: str, html: str) -> str:
+    if not html:
+        return ""
+    settings = get_settings()
+    target_dir = settings.trends_dir / "raw"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_source = re.sub(r"[^a-zA-Z0-9_-]+", "_", source)[:80] or "source"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = target_dir / f"{stamp}_{safe_source}.html"
+    try:
+        target.write_text(html, encoding="utf-8")
+        return str(target)
+    except OSError:
+        return ""
 
 
 async def fetch_multi_rank_metadata(
     sources: Optional[List[str]] = None,
     per_source_limit: int = 25,
-    include_seed_fallback: bool = True,
+    include_seed_fallback: bool = False,
+    dynamic: bool = True,
 ) -> Dict[str, Any]:
     """
     多平台并发爬取（优化版）
@@ -221,7 +293,7 @@ async def fetch_multi_rank_metadata(
         # 未来可扩展: "jinjiang", "zhangread", "qimao", "feilu"
     ]
 
-    tasks = [fetch_rank_metadata(source) for source in selected]
+    tasks = [fetch_rank_metadata_with_meta(source, dynamic=dynamic) for source in selected]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     items: List[TrendItem] = []
     status: List[Dict[str, Any]] = []
@@ -238,13 +310,15 @@ async def fetch_multi_rank_metadata(
                     "ok": False,
                     "count": 0,
                     "message": str(result),
+                    "data_kind": "failed",
                 }
             )
             continue
-        limited = result[:per_source_limit]
+        parsed_items, fetch_meta = result
+        limited = parsed_items[:per_source_limit]
         added = 0
         for item in limited:
-            key = re.sub(r"\s+", "", item.title)
+            key = f"{item.platform}|{re.sub(r'\s+', '', item.title)}"
             if key in seen_titles:
                 continue
             seen_titles.add(key)
@@ -258,6 +332,8 @@ async def fetch_multi_rank_metadata(
                 "ok": True,
                 "count": added,
                 "message": "ok",
+                "data_kind": "live",
+                "provenance": fetch_meta,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         )
@@ -265,7 +341,7 @@ async def fetch_multi_rank_metadata(
     if include_seed_fallback and len(items) < max(24, len(selected) * 6):
         seed_items = seeded_trend_items()
         for item in seed_items:
-            key = re.sub(r"\s+", "", item.title)
+            key = f"{item.platform}|{re.sub(r'\s+', '', item.title)}"
             if key in seen_titles:
                 continue
             seen_titles.add(key)
@@ -278,6 +354,8 @@ async def fetch_multi_rank_metadata(
                 "ok": True,
                 "count": len(seed_items),
                 "message": "公开抓取样本不足，已补入内置多平台样本。",
+                "data_kind": "sample",
+                "provenance": {"origin": "built_in_sample", "explicitly_requested": True},
             }
         )
 
@@ -346,10 +424,21 @@ def parse_generic_rank(html: str, base_url: str = "") -> List[TrendItem]:
     soup = BeautifulSoup(html, "lxml")
     results: List[TrendItem] = []
     seen = set()
-    for link in soup.select("a"):
+    selectors = [
+        "li a[href*='/book']",
+        "li a[href*='/novel']",
+        "li a[href*='/info']",
+        "tr a[href*='/book']",
+        "div[class*='book'] a",
+        "div[class*='novel'] a",
+    ]
+    links = soup.select(", ".join(selectors))
+    if not links:
+        links = [link for link in soup.select("a") if _looks_like_book_href(link.get("href", ""))]
+    for link in links:
         title = link.get_text(" ", strip=True)
         href = link.get("href", "")
-        if not _looks_like_book_title(title) or title in seen:
+        if not _looks_like_book_title(title) or title in seen or not _looks_like_book_href(href):
             continue
         seen.add(title)
         if href.startswith("//"):
@@ -379,10 +468,26 @@ def parse_generic_rank(html: str, base_url: str = "") -> List[TrendItem]:
 def _looks_like_book_title(title: str) -> bool:
     if len(title) < 3 or len(title) > 40:
         return False
-    bad = {"首页", "登录", "注册", "更多", "排行榜", "目录", "书库", "客户端", "充值"}
+    bad = {
+        "首页", "登录", "注册", "更多", "排行榜", "目录", "书库", "客户端", "充值",
+        "帮助中心", "作家助手", "人气榜", "月票榜", "24小时畅销榜", "分类", "搜索",
+    }
     if title in bad:
         return False
+    if any(fragment in title for fragment in ("帮助中心", "作家助手", "排行榜", "畅销榜", "月票榜")):
+        return False
     return any("\u4e00" <= char <= "\u9fff" for char in title)
+
+
+def is_valid_trend_payload(item: Dict[str, Any]) -> bool:
+    return isinstance(item, dict) and _looks_like_book_title(str(item.get("title") or "").strip())
+
+
+def _looks_like_book_href(href: str) -> bool:
+    value = (href or "").lower()
+    if not value or value.startswith(("javascript:", "mailto:", "#")):
+        return False
+    return any(fragment in value for fragment in ("/book", "/novel", "/info/", "/read/", "bookid", "novelid"))
 
 
 def parse_csv_items(content: str, source: str = "csv") -> List[TrendItem]:
@@ -790,14 +895,43 @@ def save_snapshot(
     items: List[TrendItem],
     note: str = "",
     fetch_status: Optional[List[Dict[str, Any]]] = None,
+    data_kind: Optional[str] = None,
+    parser_version: str = PARSER_VERSION,
+    provenance: Optional[Dict[str, Any]] = None,
+    status: str = "ok",
 ) -> TrendSnapshot:
     analysis = analyze_trend_items(items)
+    previous = session.exec(
+        select(TrendSnapshot)
+        .where(TrendSnapshot.source == source)
+        .order_by(TrendSnapshot.captured_at.desc())
+    ).first()
+    if previous:
+        analysis["delta"] = compare_trend_snapshots(
+            safe_json_loads(previous.raw_json, []),
+            [item.model_dump() for item in items],
+        )
     if note:
         analysis["note"] = note
     if fetch_status is not None:
         analysis["fetch_status"] = fetch_status
+    first = items[0] if items else None
+    if data_kind is None:
+        if source == "seed_market_patterns" or source.endswith("_fallback"):
+            data_kind = "sample"
+        elif source in {"manual", "csv"}:
+            data_kind = "imported"
+        else:
+            data_kind = "live"
     snapshot = TrendSnapshot(
         source=source,
+        platform=(first.platform if first else ""),
+        channel=(first.channel if first else ""),
+        data_kind=data_kind,
+        status=status,
+        item_count=len(items),
+        parser_version=parser_version,
+        provenance_json=json_dumps(provenance or {"source": source, "data_kind": data_kind}),
         raw_json=json_dumps([item.model_dump() for item in items]),
         analysis_json=json_dumps(analysis),
     )
@@ -805,3 +939,31 @@ def save_snapshot(
     session.commit()
     session.refresh(snapshot)
     return snapshot
+
+
+def compare_trend_snapshots(previous: List[Dict[str, Any]], current: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return explainable rank changes instead of only an opaque aggregate score."""
+    previous_map = {_trend_key(item): item for item in previous if item.get("title")}
+    current_map = {_trend_key(item): item for item in current if item.get("title")}
+    moved = []
+    for key, item in current_map.items():
+        if key not in previous_map:
+            continue
+        old_rank = int(previous_map[key].get("rank") or 0)
+        new_rank = int(item.get("rank") or 0)
+        if old_rank and new_rank and old_rank != new_rank:
+            moved.append({"title": item.get("title", ""), "from": old_rank, "to": new_rank, "change": old_rank - new_rank})
+    moved.sort(key=lambda item: abs(item["change"]), reverse=True)
+    return {
+        "previous_count": len(previous_map),
+        "current_count": len(current_map),
+        "new_titles": [item.get("title", "") for key, item in current_map.items() if key not in previous_map][:20],
+        "dropped_titles": [item.get("title", "") for key, item in previous_map.items() if key not in current_map][:20],
+        "rank_changes": moved[:20],
+    }
+
+
+def _trend_key(item: Dict[str, Any]) -> str:
+    platform = re.sub(r"\s+", "", str(item.get("platform") or ""))
+    title = re.sub(r"\s+", "", str(item.get("title") or "")).lower()
+    return f"{platform}|{title}"

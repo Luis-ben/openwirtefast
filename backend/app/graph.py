@@ -28,7 +28,9 @@ def ranked_book_characters(session: Session, book_id: int, limit: int = 120) -> 
     ranked = [
         character
         for character in characters
-        if _display_name_score(character.name) + degree[character.name] * 8 > 8
+        if _display_name_score(character.name) > 0
+        and (not character.confidence or character.confidence >= 0.35)
+        and _display_name_score(character.name) + degree[character.name] * 8 > 8
     ]
     ranked.sort(
         key=lambda character: (
@@ -54,6 +56,7 @@ def ranked_book_relations(
         for relation in relations
         if _display_name_score(relation.source_name) > 0
         and _display_name_score(relation.target_name) > 0
+        and (not relation.confidence or relation.confidence >= 0.35)
         and (not character_names or (relation.source_name in character_names and relation.target_name in character_names))
     ]
     degree: Counter[str] = Counter()
@@ -115,6 +118,9 @@ def _build_graph(
                 "motivation": character.motivation,
                 "state": character.state,
                 "first_seen": character.first_seen,
+                "confidence": character.confidence,
+                "aliases": character.aliases_json,
+                "evidence": character.evidence_json,
             },
         )
 
@@ -237,6 +243,28 @@ def _display_name_score(name: str) -> int:
         "平日",
         "陶醉",
         "解释",
+        "明显",
+        "平台",
+        "合理",
+        "重要",
+        "正常",
+        "简单",
+        "复杂",
+        "成功",
+        "失败",
+        "时间",
+        "地方",
+        "东西",
+        "事情",
+        "问题",
+        "声音",
+        "目光",
+        "身影",
+        "动作",
+        "力量",
+        "气息",
+        "心中",
+        "眼前",
         "成功",
         "回头",
         "余裕",

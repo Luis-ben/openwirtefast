@@ -4,8 +4,12 @@
 .playwright-cli/
 __pycache__/
 .pytest_cache/
+.pytest-runtime/
+.pytest-tmp/
 *.pyc
 *.log
+*.sqlite3-shm
+*.sqlite3-wal
 output/
 pt_root.txt
 backend/pt_out.txt
@@ -16,6 +20,7 @@ data/chroma/*
 data/drafts/*
 data/trends/*
 data/exports/*
+data/backups/*
 !data/uploads/.gitkeep
 !data/chroma/.gitkeep
 !data/drafts/.gitkeep

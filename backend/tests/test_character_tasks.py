@@ -32,6 +32,24 @@ def test_character_task_board_assigns_narrative_roles():
     assert board["next_actions"]
 
 
+def test_character_task_board_uses_name_from_protagonist_description_and_cutoff():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="人物截止章", protagonist="陆烬，22岁，青霄宗弃徒")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(Character(project_id=project.id, name="陆烬", role="主角", first_seen="1"))
+        session.add(Character(project_id=project.id, name="演示人物", role="盟友", first_seen="8"))
+        session.commit()
+
+        board = character_task_board(session, project.id, before_chapter=8)
+
+    assert board["protagonist"] == "陆烬"
+    assert [item["name"] for item in board["tasks"]] == ["陆烬"]
+
+
 @pytest.mark.asyncio
 async def test_chapter_context_includes_character_tasks():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False})

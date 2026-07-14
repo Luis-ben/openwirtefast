@@ -1,4 +1,4 @@
-import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendSnapshot } from "./types";
+import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendOverview, TrendSnapshot } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -9,8 +9,19 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+async function requestOptional<T>(url: string, init?: RequestInit): Promise<T | null> {
+  const response = await fetch(url, init);
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || response.statusText);
+  }
+  return response.json() as Promise<T>;
+}
+
 export const api = {
   llmStatus: () => request<LlmStatus>("/api/llm/status"),
+  integrations: () => request<IntegrationStatus>("/api/system/integrations"),
   llmTest: () => request<LlmStatus>("/api/llm/test", { method: "POST" }),
   llmSettings: () => request<LlmSettings>("/api/llm/settings"),
   saveLlmSettings: (payload: LlmSettingsUpdate) =>
@@ -45,14 +56,29 @@ export const api = {
   bookGraphFactions: (id: number) => request<GraphFactions>(`/api/books/${id}/graph/factions`),
   bookExportUrl: (id: number) => `/api/books/${id}/export`,
   job: (id: string) => request<Job>(`/api/jobs/${id}`),
+  cancelJob: (id: string) => request<Job>(`/api/jobs/${id}/cancel`, { method: "POST" }),
+  retryJob: (id: string) => request<Job>(`/api/jobs/${id}/retry`, { method: "POST" }),
   fetchTrends: (source = "qidian_newsign", url = "") =>
     request<TrendSnapshot>("/api/trends/fetch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source, url: url || null })
     }),
+  fetchAllTrends: (sources: string[] = []) =>
+    request<{
+      success: boolean;
+      snapshots: Array<{ id: number; source: string; count: number; platform: string; data_kind: string }>;
+      status: Array<Record<string, unknown>>;
+      total_items: number;
+      message: string;
+    }>("/api/trends/fetch-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sources, per_source_limit: 25, include_seed_fallback: false, dynamic: true })
+    }),
   seedTrends: () => request<TrendSnapshot>("/api/trends/seed", { method: "POST" }),
   trends: () => request<TrendSnapshot[]>("/api/trends"),
+  trendsOverview: () => request<TrendOverview>("/api/trends/overview"),
   trend: (id: number) => request<TrendSnapshot>(`/api/trends/${id}`),
   importTrendItems: (items: TrendItem[]) =>
     request<TrendSnapshot>("/api/trends/import", {
@@ -161,6 +187,13 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ start_chapter: startChapter, count, user_direction: userDirection })
+    }),
+  projectMarathon: (id: number) => requestOptional<Job>(`/api/projects/${id}/marathon-job`),
+  startProjectMarathon: (id: number, payload: NovelMarathonPayload) =>
+    request<Job>(`/api/projects/${id}/marathon-job`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
     }),
   autoWriteJob: (payload: {
     project_id?: number | null;

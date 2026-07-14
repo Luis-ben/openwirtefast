@@ -7,11 +7,22 @@ export type Book = {
   chapter_count: number;
   summary: string;
   style_profile: Record<string, unknown>;
+  content_sha256?: string;
+  duplicate_of_id?: number | null;
+  deduplicated?: boolean;
+  provenance?: Record<string, unknown>;
+  analysis_version?: string;
+  analysis_mode?: string;
+  llm_mode?: string;
 };
 
 export type BookSearchHit = {
   content: string;
-  metadata: string;
+  metadata: string | Record<string, unknown>;
+  citation?: { book_id?: number; chapter_id?: number | null; chunk_id?: number | null };
+  retrieval?: string;
+  score?: number;
+  retrieval_scores?: Record<string, number>;
 };
 
 export type StyleProfile = {
@@ -166,12 +177,34 @@ export type Job = {
   progress: number;
   message: string;
   result: Record<string, unknown>;
+  checkpoint: Record<string, unknown>;
   error: string;
+  attempts?: number;
+  max_attempts?: number;
+  resumable?: boolean;
+  cancel_requested?: boolean;
+  heartbeat_at?: string | null;
+};
+
+export type NovelMarathonPayload = {
+  start_chapter: number;
+  target_words: number;
+  minimum_chapter: number;
+  max_chapter: number;
+  audit_every_chapters: number;
+  user_direction?: string;
 };
 
 export type TrendSnapshot = {
   id: number;
   source: string;
+  platform?: string;
+  channel?: string;
+  data_kind?: "live" | "imported" | "sample" | "failed" | string;
+  status?: string;
+  item_count?: number;
+  parser_version?: string;
+  provenance?: Record<string, unknown>;
   captured_at: string;
   analysis: Record<string, unknown>;
   items?: TrendItem[];
@@ -186,6 +219,32 @@ export type TrendItem = {
   intro?: string;
   heat?: string;
   url?: string;
+  platform?: string;
+  source?: string;
+  channel?: string;
+};
+
+export type TrendOverview = {
+  captured_at: string;
+  snapshot_count: number;
+  item_count: number;
+  data_kinds: Record<string, number>;
+  platforms: Array<{ name: string; count: number; percent: number }>;
+  categories: Array<{ name: string; count: number; percent: number }>;
+  snapshots: TrendSnapshot[];
+};
+
+export type IntegrationStatus = {
+  embedding_backend: string;
+  note: string;
+  integrations: Array<{
+    id: string;
+    name: string;
+    available: boolean;
+    active: boolean;
+    role: string;
+    url: string;
+  }>;
 };
 
 export type MaterialPolishResult = {
@@ -316,33 +375,70 @@ export type ChapterContext = {
   project_hits: ProjectSearchHit[];
   board: ProjectBoard;
   character_tasks: CharacterTaskBoard;
+  compiled_context?: {
+    text: string;
+    manifest: Array<Record<string, unknown>>;
+    characters: number;
+    estimated_tokens: number;
+    token_budget: number;
+    truncated: boolean;
+  };
 };
 
 export type LlmStatus = {
   configured: boolean;
   mode: string;
   base_url: string;
+  wire_api?: string;
+  auth_mode?: string;
+  json_mode?: string;
   chat_model: string;
   embedding_model: string;
   allow_fake_llm: boolean;
+  embedding_backend?: string;
+  embedding_collection?: string;
+  semantic_embeddings?: boolean;
+  llm_request_timeout_seconds?: number;
+  llm_max_output_tokens?: number;
+  llm_reasoning_effort?: string;
   ok?: boolean;
   message?: string;
 };
 
 export type LlmSettings = {
   openai_base_url: string;
+  wire_api: string;
+  auth_mode: string;
   chat_model: string;
+  llm_request_timeout_seconds: number;
+  llm_max_output_tokens: number;
+  llm_reasoning_effort: string;
+  llm_json_mode: string;
   embedding_model: string;
+  embedding_backend: string;
+  embedding_model_path: string;
   allow_fake_llm: boolean;
+  book_analysis_ai_final_report: boolean;
+  writer_ai_quality_check: boolean;
   has_api_key: boolean;
   api_key_preview: string;
 };
 
 export type LlmSettingsUpdate = {
   openai_base_url: string;
+  wire_api: string;
+  auth_mode: string;
   openai_api_key?: string;
   chat_model: string;
+  llm_request_timeout_seconds: number;
+  llm_max_output_tokens: number;
+  llm_reasoning_effort: string;
+  llm_json_mode: string;
   embedding_model: string;
+  embedding_backend: string;
+  embedding_model_path: string;
   allow_fake_llm: boolean;
+  book_analysis_ai_final_report: boolean;
+  writer_ai_quality_check: boolean;
   clear_api_key?: boolean;
 };

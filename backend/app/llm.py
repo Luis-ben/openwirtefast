@@ -1,18 +1,100 @@
+import hashlib
+import json
+import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from .config import get_settings
+
+
+ENDPOINT_FALLBACK_STATUSES = {
+    400,
+    401,
+    403,
+    404,
+    405,
+    408,
+    415,
+    422,
+    424,
+    429,
+    500,
+    501,
+    502,
+    503,
+    504,
+    520,
+    521,
+    522,
+    523,
+    524,
+    525,
+    526,
+    527,
+}
+
+
+def is_retryable_llm_error(exc: BaseException) -> bool:
+    # A read timeout can happen after the provider already generated and billed
+    # the response, so repeating it automatically risks duplicate work.
+    if isinstance(exc, httpx.ReadTimeout):
+        return False
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+            httpx.WriteError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status in {408, 424, 429} or status >= 500
+    return False
 
 
 class LLMClient:
     def __init__(self) -> None:
         self.settings = get_settings()
+        self._bge_model: Any = None
 
     @property
     def available(self) -> bool:
-        return bool(self.settings.openai_api_key)
+        return bool(self.settings.openai_api_key) or (self.settings.auth_mode or "").strip().lower() == "none"
+
+    @property
+    def wire_api(self) -> str:
+        value = (self.settings.wire_api or "auto").strip().lower().replace("-", "_")
+        return value if value in {"auto", "chat_completions", "responses"} else "auto"
+
+    @property
+    def json_mode(self) -> str:
+        value = (self.settings.llm_json_mode or "auto").strip().lower()
+        return value if value in {"auto", "native", "prompt"} else "auto"
+
+    @property
+    def embedding_backend(self) -> str:
+        requested = (self.settings.embedding_backend or "auto").strip().lower()
+        if requested in {"openai", "api"} and self.available:
+            return "openai"
+        if requested in {"bge", "bge_m3", "flagembedding"}:
+            return "bge_m3"
+        if requested == "auto" and self.available:
+            return "openai"
+        if requested == "auto" and Path(self.settings.embedding_model_path).exists() and self._flag_embedding_available():
+            return "bge_m3"
+        return "hash_ngram"
+
+    @property
+    def embedding_collection_name(self) -> str:
+        # Version the collection so changing dimensions never corrupts an old index.
+        return f"booker_memory_v2_{self.embedding_backend}"
 
     async def chat_json(
         self,
@@ -20,13 +102,22 @@ class LLMClient:
         user: str,
         fallback: Dict[str, Any],
         temperature: float = 0.3,
+        max_output_tokens: Optional[int] = None,
+        stream: bool = False,
     ) -> Dict[str, Any]:
         from .utils import safe_json_loads
 
         if not self.available and self.settings.allow_fake_llm:
             return fallback
 
-        content = await self.chat(system, user, temperature=temperature, response_format="json_object")
+        content = await self.chat(
+            system,
+            user,
+            temperature=temperature,
+            response_format="json_object",
+            max_output_tokens=max_output_tokens,
+            stream=stream,
+        )
         return safe_json_loads(content, fallback)
 
     async def chat_structured(
@@ -64,6 +155,8 @@ class LLMClient:
         schema: type,
         temperature: float,
     ) -> Optional[Dict[str, Any]]:
+        if self.wire_api != "chat_completions" or self.json_mode == "prompt":
+            return None
         try:
             import instructor  # type: ignore
             from openai import AsyncOpenAI  # type: ignore
@@ -106,11 +199,16 @@ class LLMClient:
         user: str,
         temperature: float = 0.5,
         response_format: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        stream: bool = False,
     ) -> str:
         if not self.available:
             if self.settings.allow_fake_llm:
                 return self._fake_response(user, response_format=response_format)
             raise RuntimeError("OPENAI_API_KEY is not configured.")
+
+        if self.wire_api == "responses":
+            return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
 
         payload: Dict[str, Any] = {
             "model": self.settings.chat_model,
@@ -120,9 +218,26 @@ class LLMClient:
             ],
             "temperature": temperature,
         }
-        if response_format:
+        reasoning_effort = (self.settings.llm_reasoning_effort or "").strip().lower()
+        if reasoning_effort in {"minimal", "low", "medium", "high"}:
+            payload["reasoning_effort"] = reasoning_effort
+        output_limit = self._output_limit(max_output_tokens)
+        if output_limit:
+            payload["max_completion_tokens"] = output_limit
+        if stream:
+            payload["stream"] = True
+        if response_format and self.json_mode != "prompt":
             payload["response_format"] = {"type": response_format}
 
+        if self.wire_api == "auto":
+            try:
+                return await self._post_chat(payload)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {400, 404, 405, 415, 422}:
+                    raise
+                return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
+            except RuntimeError:
+                return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
         return await self._post_chat(payload)
 
     def status(self) -> Dict[str, Any]:
@@ -130,9 +245,18 @@ class LLMClient:
             "configured": self.available,
             "mode": "api" if self.available else ("demo" if self.settings.allow_fake_llm else "disabled"),
             "base_url": self.settings.openai_base_url,
+            "wire_api": self.wire_api,
+            "json_mode": self.json_mode,
+            "auth_mode": self.settings.auth_mode,
             "chat_model": self.settings.chat_model,
+            "llm_request_timeout_seconds": self.settings.llm_request_timeout_seconds,
+            "llm_max_output_tokens": self.settings.llm_max_output_tokens,
+            "llm_reasoning_effort": self.settings.llm_reasoning_effort,
             "embedding_model": self.settings.embedding_model,
             "allow_fake_llm": self.settings.allow_fake_llm,
+            "embedding_backend": self.embedding_backend,
+            "embedding_collection": self.embedding_collection_name,
+            "semantic_embeddings": self.embedding_backend != "hash_ngram",
         }
 
     async def smoke_test(self) -> Dict[str, Any]:
@@ -151,33 +275,266 @@ class LLMClient:
             info.update({"ok": False, "message": str(exc)})
         return info
 
-    @retry(wait=wait_exponential(min=1, max=8), stop=stop_after_attempt(3))
+    @retry(
+        wait=wait_exponential(min=1, max=8),
+        stop=stop_after_attempt(3),
+        retry=retry_if_exception(is_retryable_llm_error),
+        reraise=True,
+    )
     async def _post_chat(self, payload: Dict[str, Any]) -> str:
-        headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
-        async with httpx.AsyncClient(timeout=120) as client:
-            response = await client.post(
-                f"{self.settings.openai_base_url.rstrip('/')}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            data = response.json()
-            return data["choices"][0]["message"]["content"]
+        headers = self._auth_headers()
+        last_response: Optional[httpx.Response] = None
+        last_parse_error: Optional[Exception] = None
+        timeout = max(30, int(self.settings.llm_request_timeout_seconds or 240))
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for endpoint in self._endpoint_candidates("chat/completions"):
+                candidate = dict(payload)
+                response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "response_format" in candidate:
+                    candidate.pop("response_format", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "temperature" in candidate:
+                    candidate.pop("temperature", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "reasoning_effort" in candidate:
+                    candidate.pop("reasoning_effort", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "max_completion_tokens" in candidate:
+                    candidate["max_tokens"] = candidate.pop("max_completion_tokens")
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "max_tokens" in candidate:
+                    candidate.pop("max_tokens", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "stream" in candidate:
+                    candidate.pop("stream", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                last_response = response
+                if response.status_code in ENDPOINT_FALLBACK_STATUSES:
+                    continue
+                response.raise_for_status()
+                try:
+                    if candidate.get("stream") and (
+                        "text/event-stream" in response.headers.get("content-type", "").lower()
+                        or response.text.lstrip().startswith("data:")
+                    ):
+                        return self._chat_completion_stream_text(response.text)
+                    return self._chat_completion_text(response.json())
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    last_parse_error = exc
+        if last_response is not None and last_response.is_error:
+            last_response.raise_for_status()
+        if last_parse_error is not None:
+            raise RuntimeError("Compatible chat endpoint returned no usable message text.") from last_parse_error
+        raise RuntimeError("No compatible chat/completions endpoint was found.")
+
+    @retry(
+        wait=wait_exponential(min=1, max=8),
+        stop=stop_after_attempt(3),
+        retry=retry_if_exception(is_retryable_llm_error),
+        reraise=True,
+    )
+    async def _post_responses(
+        self,
+        system: str,
+        user: str,
+        temperature: float,
+        response_format: Optional[str],
+        max_output_tokens: Optional[int] = None,
+    ) -> str:
+        headers = self._auth_headers()
+        payload: Dict[str, Any] = {
+            "model": self.settings.chat_model,
+            "instructions": system,
+            "input": user,
+            "temperature": temperature,
+        }
+        if response_format == "json_object" and self.json_mode != "prompt":
+            payload["text"] = {"format": {"type": "json_object"}}
+        reasoning_effort = (self.settings.llm_reasoning_effort or "").strip().lower()
+        if reasoning_effort in {"minimal", "low", "medium", "high"}:
+            payload["reasoning"] = {"effort": reasoning_effort}
+        output_limit = self._output_limit(max_output_tokens)
+        if output_limit:
+            payload["max_output_tokens"] = output_limit
+
+        last_response: Optional[httpx.Response] = None
+        last_parse_error: Optional[Exception] = None
+        timeout = max(30, int(self.settings.llm_request_timeout_seconds or 240))
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for endpoint in self._endpoint_candidates("responses"):
+                candidate = dict(payload)
+                response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "text" in candidate:
+                    candidate.pop("text", None)
+                    candidate["instructions"] = f"{system}\n必须只输出合法 JSON，不要使用 Markdown 代码块。"
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "temperature" in candidate:
+                    candidate.pop("temperature", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "reasoning" in candidate:
+                    candidate.pop("reasoning", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "max_output_tokens" in candidate:
+                    candidate.pop("max_output_tokens", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                last_response = response
+                if response.status_code in ENDPOINT_FALLBACK_STATUSES:
+                    continue
+                response.raise_for_status()
+                try:
+                    return self._responses_text(response.json())
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    last_parse_error = exc
+        if last_response is not None and last_response.is_error:
+            last_response.raise_for_status()
+        if last_parse_error is not None:
+            raise RuntimeError("Compatible Responses endpoint returned no usable output text.") from last_parse_error
+        raise RuntimeError("No compatible Responses API endpoint was found.")
+
+    def _output_limit(self, requested: Optional[int]) -> int:
+        configured = max(0, int(self.settings.llm_max_output_tokens or 0))
+        if requested is None:
+            return configured
+        requested = max(0, int(requested))
+        if not configured:
+            return requested
+        if not requested:
+            return configured
+        return min(configured, requested)
+
+    def _endpoint_candidates(self, endpoint: str) -> List[str]:
+        base = self.settings.openai_base_url.rstrip("/")
+        normalized_endpoint = endpoint.strip("/")
+        for known in ("chat/completions", "responses", "embeddings"):
+            suffix = f"/{known}"
+            if base.lower().endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        candidates = [f"{base}/{normalized_endpoint}"]
+        if not base.lower().endswith("/v1"):
+            candidates.append(f"{base}/v1/{normalized_endpoint}")
+        return list(dict.fromkeys(candidates))
+
+    def _auth_headers(self) -> Dict[str, str]:
+        mode = (self.settings.auth_mode or "bearer").strip().lower().replace("-", "_")
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if mode in {"bearer", "both"} and self.settings.openai_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.openai_api_key}"
+        if mode in {"api_key", "both"} and self.settings.openai_api_key:
+            headers["api-key"] = self.settings.openai_api_key
+        if mode in {"x_api_key", "both"} and self.settings.openai_api_key:
+            headers["x-api-key"] = self.settings.openai_api_key
+        return headers
+
+    @staticmethod
+    def _chat_completion_text(data: Dict[str, Any]) -> str:
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("Chat Completions API returned no choices.")
+        message = choices[0].get("message") or {}
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    value = item.get("text") or item.get("content")
+                    if isinstance(value, str):
+                        parts.append(value)
+            if parts:
+                return "\n".join(parts)
+        raise RuntimeError("Chat Completions API returned no message text.")
+
+    @classmethod
+    def _chat_completion_stream_text(cls, body: str) -> str:
+        parts: List[str] = []
+        for line in str(body or "").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            payload = stripped[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                data = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or choice.get("message") or {}
+            content = delta.get("content") if isinstance(delta, dict) else None
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    value = item.get("text") or item.get("content")
+                    if isinstance(value, str):
+                        parts.append(value)
+        text = "".join(parts)
+        if text:
+            return text
+        raise RuntimeError("Streaming chat endpoint returned no usable message text.")
+
+    @staticmethod
+    def _responses_text(data: Dict[str, Any]) -> str:
+        direct = data.get("output_text")
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        parts: List[str] = []
+        for output in data.get("output", []) or []:
+            if not isinstance(output, dict):
+                continue
+            for content in output.get("content", []) or []:
+                if not isinstance(content, dict):
+                    continue
+                value = content.get("text") or content.get("output_text")
+                if isinstance(value, str):
+                    parts.append(value)
+        if parts:
+            return "\n".join(parts)
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            message = choices[0].get("message") or {}
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"]
+        raise RuntimeError("Responses API returned no output text.")
 
     async def embed(self, texts: List[str]) -> List[List[float]]:
-        if not self.available:
+        if self.embedding_backend == "bge_m3":
+            try:
+                import asyncio
+
+                return await asyncio.to_thread(self._embed_bge, texts)
+            except Exception:
+                # A local model may be configured but not downloaded yet. Keep the
+                # application usable and let the status expose the actual backend.
+                return [self._hash_embedding(text) for text in texts]
+        if not self.available or self.embedding_backend == "hash_ngram":
             return [self._hash_embedding(text) for text in texts]
-        headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
+        headers = self._auth_headers()
         payload = {"model": self.settings.embedding_model, "input": texts}
-        async with httpx.AsyncClient(timeout=120) as client:
-            response = await client.post(
-                f"{self.settings.openai_base_url.rstrip('/')}/embeddings",
-                headers=headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            data = response.json()
-            return [item["embedding"] for item in data["data"]]
+        try:
+            async with httpx.AsyncClient(timeout=120) as client:
+                for endpoint in self._endpoint_candidates("embeddings"):
+                    response = await client.post(endpoint, headers=headers, json=payload)
+                    if response.status_code in ENDPOINT_FALLBACK_STATUSES:
+                        continue
+                    response.raise_for_status()
+                    try:
+                        data = response.json()
+                        vectors = [item["embedding"] for item in data["data"]]
+                        if vectors:
+                            return vectors
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                raise RuntimeError("No compatible embeddings endpoint was found.")
+        except Exception:
+            return [self._hash_embedding(text) for text in texts]
 
     def _fake_response(self, user: str, response_format: Optional[str] = None) -> str:
         if response_format == "json_object":
@@ -240,9 +597,37 @@ class LLMClient:
         preview = user[:240].replace("\n", " ")
         return f"演示模式输出：已接收需求“{preview}...”，请配置 API Key 获得完整 AI 生成结果。"
 
-    def _hash_embedding(self, text: str, dims: int = 128) -> List[float]:
+    def _hash_embedding(self, text: str, dims: int = 384) -> List[float]:
+        """Deterministic lexical fallback; unlike the old position hash it is order-stable."""
         vec = [0.0] * dims
-        for idx, char in enumerate(text):
-            vec[(ord(char) + idx) % dims] += 1.0
+        normalized = re.sub(r"\s+", "", (text or "").lower())
+        features = re.findall(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]", normalized)
+        for token in features:
+            grams = [token]
+            if re.fullmatch(r"[\u4e00-\u9fff]", token) is None:
+                grams.extend(token[index : index + 2] for index in range(max(0, len(token) - 1)))
+            for gram in grams:
+                digest = hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest()
+                index = int.from_bytes(digest[:4], "big") % dims
+                sign = 1.0 if digest[4] % 2 else -1.0
+                vec[index] += sign
         norm = sum(value * value for value in vec) ** 0.5 or 1.0
         return [value / norm for value in vec]
+
+    @staticmethod
+    def _flag_embedding_available() -> bool:
+        try:
+            import FlagEmbedding  # type: ignore  # noqa: F401
+
+            return True
+        except Exception:
+            return False
+
+    def _embed_bge(self, texts: List[str]) -> List[List[float]]:
+        if self._bge_model is None:
+            from FlagEmbedding import BGEM3FlagModel  # type: ignore
+
+            self._bge_model = BGEM3FlagModel(self.settings.embedding_model_path, use_fp16=False)
+        output = self._bge_model.encode(texts, batch_size=8, max_length=2048)
+        dense = output.get("dense_vecs") if isinstance(output, dict) else output
+        return [list(map(float, vector)) for vector in dense]

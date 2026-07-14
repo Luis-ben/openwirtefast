@@ -47,6 +47,8 @@ async def test_memory_index_project_search_and_context_respect_before_chapter():
         session.add(Fact(project_id=project.id, chapter_no=4, fact_type="未来", content="未来章才出现的钥匙"))
         session.add(Draft(project_id=project.id, chapter_no=2, title="暗号", content="许晚留下暗号，暗号指向地宫。", summary="暗号指向地宫"))
         session.add(Draft(project_id=project.id, chapter_no=5, title="未来", content="未来章才出现的钥匙打开石门。", summary="未来钥匙"))
+        session.add(Character(project_id=project.id, name="未来人物", first_seen="4", state="尚未登场"))
+        session.add(Relation(project_id=project.id, source_name="未来人物", target_name="林澈", relation_type="未来盟友", chapter_start=4))
         session.commit()
 
         direct_hits = await MemoryIndex().search(session, "铜钱 地宫 钥匙", project_id=project.id, limit=10)
@@ -57,3 +59,31 @@ async def test_memory_index_project_search_and_context_respect_before_chapter():
     assert package["project_hits"]
     assert any("铜钱会发光" in hit["content"] or "暗号指向地宫" in hit["content"] for hit in package["project_hits"])
     assert not any("未来章才出现的钥匙" in hit["content"] for hit in package["project_hits"])
+    assert not any("未来人物" in hit["content"] for hit in package["project_hits"])
+    assert not any(item["name"] == "未来人物" for item in package["characters"])
+
+
+@pytest.mark.asyncio
+async def test_memory_index_rejects_unscoped_cross_book_search(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    def unexpected_search(*args, **kwargs):
+        raise AssertionError("unscoped search must stop before touching the shared book index")
+
+    monkeypatch.setattr("backend.app.rag.search_chunks_fts", unexpected_search)
+    with Session(engine) as session:
+        memory = MemoryIndex()
+        memory.chroma = None
+        results = await memory.search(session, "其他项目的秘密", limit=5)
+
+    assert results == []
+
+
+@pytest.mark.asyncio
+async def test_memory_index_does_not_accept_book_and_project_scope_together():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        with pytest.raises(ValueError, match="either book_id or project_id"):
+            await MemoryIndex().search(session, "冲突作用域", book_id=1, project_id=2)

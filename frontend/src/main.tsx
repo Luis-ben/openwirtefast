@@ -7,6 +7,7 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  CircleStop,
   FileUp,
   Download,
   FileText,
@@ -18,6 +19,7 @@ import {
   Palette,
   PenLine,
   RefreshCw,
+  RotateCcw,
   Search,
   ServerCog,
   ShieldCheck,
@@ -28,7 +30,7 @@ import {
   Trash2
 } from "lucide-react";
 import { api } from "./api";
-import type { Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, TrendSnapshot } from "./types";
+import type { Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, TrendOverview, TrendSnapshot } from "./types";
 import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart, QualityRadarChart } from "./charts";
 import "./styles.css";
 
@@ -83,6 +85,10 @@ const demoBook: Book = {
 const demoTrend: TrendSnapshot = {
   id: 7001,
   source: "preview_market",
+  platform: "预览平台",
+  channel: "示例榜",
+  data_kind: "sample",
+  status: "ok",
   captured_at: "2026-06-09T11:00:00Z",
   analysis: {
     hot_genres: ["都市异能", "悬疑探案", "现言事业线"],
@@ -90,9 +96,9 @@ const demoTrend: TrendSnapshot = {
     chapter_pattern: "3-5章形成一个小闭环，20-30章完成一段大故事"
   },
   items: [
-    { rank: 1, title: "夜航档案", author: "样例作者", category: "悬疑", heat: "热度 92" },
-    { rank: 2, title: "旧城术士", author: "样例作者", category: "都市异能", heat: "热度 88" },
-    { rank: 3, title: "她的第二身份", author: "样例作者", category: "现言", heat: "热度 85" }
+    { rank: 1, title: "夜航档案", author: "样例作者", category: "悬疑", heat: "热度 92", platform: "预览平台" },
+    { rank: 2, title: "旧城术士", author: "样例作者", category: "都市异能", heat: "热度 88", platform: "预览平台" },
+    { rank: 3, title: "她的第二身份", author: "样例作者", category: "现言", heat: "热度 85", platform: "预览平台" }
   ]
 };
 
@@ -322,7 +328,10 @@ function App() {
   const [audit, setAudit] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [job, setJob] = useState<Job | null>(null);
+  const [marathonJob, setMarathonJob] = useState<Job | null>(null);
   const [llm, setLlm] = useState<LlmStatus | null>(null);
+  const [trendOverview, setTrendOverview] = useState<TrendOverview | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [error, setError] = useState<string>("");
 
   const refresh = async () => {
@@ -332,23 +341,29 @@ function App() {
       setProjects([demoProject]);
       setPresets([]);
       setLlm(demoLlm);
+      setTrendOverview(null);
+      setIntegrations(null);
       setSelectedBookId(demoBook.id);
       setSelectedTrendId(demoTrend.id);
       setSelectedProjectId(demoProject.id);
       return;
     }
-    const [nextBooks, nextTrends, nextProjects, nextPresets, nextLlm] = await Promise.all([
+    const [nextBooks, nextTrends, nextProjects, nextPresets, nextLlm, nextOverview, nextIntegrations] = await Promise.all([
       api.books(),
       api.trends(),
       api.projects(),
       api.presets(),
-      api.llmStatus()
+      api.llmStatus(),
+      api.trendsOverview(),
+      api.integrations()
     ]);
     setBooks(nextBooks);
     setTrends(nextTrends);
     setProjects(nextProjects);
     setPresets(nextPresets);
     setLlm(nextLlm);
+    setTrendOverview(nextOverview);
+    setIntegrations(nextIntegrations);
     if (!selectedBookId && nextBooks[0]) setSelectedBookId(nextBooks[0].id);
     if (!selectedTrendId && nextTrends[0]) setSelectedTrendId(nextTrends[0].id);
     if (!selectedProjectId && nextProjects[0]) setSelectedProjectId(nextProjects[0].id);
@@ -405,22 +420,68 @@ function App() {
   }, [previewMode, selectedProjectId, selectedTrendId, projects]);
 
   useEffect(() => {
-    if (!job || job.status === "done" || job.status === "failed") return;
+    if (previewMode || !selectedProjectId) {
+      setMarathonJob(null);
+      return;
+    }
+    let disposed = false;
+    api.projectMarathon(selectedProjectId)
+      .then((next) => {
+        if (!disposed) setMarathonJob(next);
+      })
+      .catch((err) => {
+        if (!disposed) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [previewMode, selectedProjectId]);
+
+  useEffect(() => {
+    if (!job || ["done", "failed", "cancelled", "interrupted"].includes(job.status)) return;
     const timer = window.setInterval(async () => {
-      const next = await api.job(job.id);
-      setJob(next);
-      if (next.status === "done") {
+      try {
+        const next = await api.job(job.id);
+        setJob(next);
+        if (next.status === "done") {
         const projectId = typeof next.result?.project === "object" && next.result.project
           ? Number((next.result.project as Record<string, unknown>).id ?? 0)
           : 0;
         if (job.job_type === "auto_write" && projectId) {
           setSelectedProjectId(projectId);
         }
-        await refresh();
+          await refresh();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
       }
     }, 1200);
     return () => window.clearInterval(timer);
   }, [job]);
+
+  useEffect(() => {
+    if (!marathonJob || ["done", "failed", "cancelled", "interrupted"].includes(marathonJob.status)) return;
+    const completed = Number(marathonJob.checkpoint?.completed_chapters ?? 0);
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.job(marathonJob.id);
+        setMarathonJob(next);
+        const nextCompleted = Number(next.checkpoint?.completed_chapters ?? 0);
+        if (selectedProjectId && nextCompleted !== completed) {
+          const [detail, nextBoard] = await Promise.all([
+            api.project(selectedProjectId),
+            api.board(selectedProjectId)
+          ]);
+          setProjectDetail(detail);
+          setBoard(nextBoard);
+        }
+        if (next.status === "done") await refresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [marathonJob, selectedProjectId]);
 
   const run = async <T,>(label: string, action: () => Promise<T>, after?: (value: T) => void) => {
     setBusy(label);
@@ -510,7 +571,20 @@ function App() {
         </header>
 
         {error && <div className="alert">{error}</div>}
-        {job && <JobBanner job={job} />}
+        {job && (
+          <JobBanner
+            job={job}
+            onCancel={() => run("取消任务", () => api.cancelJob(job.id), setJob)}
+            onRetry={() => run("重试任务", () => api.retryJob(job.id), setJob)}
+          />
+        )}
+        {marathonJob && marathonJob.id !== job?.id && (
+          <JobBanner
+            job={marathonJob}
+            onCancel={() => run("取消长篇任务", () => api.cancelJob(marathonJob.id), setMarathonJob)}
+            onRetry={() => run("重试长篇任务", () => api.retryJob(marathonJob.id), setMarathonJob)}
+          />
+        )}
 
         {tab === "home" && (
           <HomePanel
@@ -548,13 +622,14 @@ function App() {
             setSelectedTrendId={setSelectedTrendId}
             detail={trendDetail}
             onFetch={(source, url) => run("抓取榜单元数据", () => api.fetchTrends(source, url), (snapshot) => setSelectedTrendId(snapshot.id))}
+            onFetchAll={() => run("抓取全部平台", api.fetchAllTrends, (result) => result.snapshots[0] && setSelectedTrendId(result.snapshots[0].id))}
             onSeed={() => run("导入趋势样本", api.seedTrends, (snapshot) => setSelectedTrendId(snapshot.id))}
             onCsv={(file) => run("导入 CSV", () => api.importTrendCsv(file), (snapshot) => setSelectedTrendId(snapshot.id))}
           />
         )}
 
         {tab === "trends-overview" && (
-          <TrendsOverviewPanel trends={trends} />
+          <TrendsOverviewPanel trends={trends} overview={trendOverview} />
         )}
 
         {tab === "studio" && (
@@ -570,6 +645,7 @@ function App() {
             market={market}
             board={board}
             characterTasks={characterTasks}
+            marathonJob={marathonJob}
             onCreate={(payload) => run("创建项目", () => api.createProject(payload), (project) => setSelectedProjectId(project.id))}
             onPolishMaterial={(payload) => run("优化扩展素材", () => api.polishMaterial(payload))}
             onMaterialPlan={(payload) =>
@@ -595,6 +671,15 @@ function App() {
             }
             onAutoWrite={(payload) =>
               run("启动一键自动写作", () => api.autoWriteJob(payload), setJob)
+            }
+            onStartMarathon={(projectId, payload) =>
+              run("启动长篇马拉松", () => api.startProjectMarathon(projectId, payload), setMarathonJob)
+            }
+            onCancelMarathon={(jobId) =>
+              run("取消长篇任务", () => api.cancelJob(jobId), setMarathonJob)
+            }
+            onRetryMarathon={(jobId) =>
+              run("重试长篇任务", () => api.retryJob(jobId), setMarathonJob)
             }
             onDelete={(projectId, chapterNo) =>
               run("删除章节", () => api.deleteChapter(projectId, chapterNo), () => api.project(projectId).then(setProjectDetail))
@@ -639,6 +724,7 @@ function App() {
         {tab === "settings" && (
           <ApiSettingsPanel
             status={llm}
+            integrations={integrations}
             onSaved={(nextStatus) => {
               setLlm(nextStatus);
               refresh().catch((err) => setError(err.message));
@@ -873,17 +959,29 @@ const providerPresets = [
 
 function ApiSettingsPanel({
   status,
+  integrations,
   onSaved
 }: {
   status: LlmStatus | null;
+  integrations: IntegrationStatus | null;
   onSaved: (status: LlmStatus) => void;
 }) {
   const [settings, setSettings] = useState<LlmSettings | null>(null);
   const [baseUrl, setBaseUrl] = useState("");
+  const [wireApi, setWireApi] = useState("auto");
+  const [authMode, setAuthMode] = useState("bearer");
+  const [jsonMode, setJsonMode] = useState("auto");
+  const [reasoningEffort, setReasoningEffort] = useState("");
+  const [requestTimeout, setRequestTimeout] = useState("240");
+  const [maxOutputTokens, setMaxOutputTokens] = useState("4096");
   const [apiKey, setApiKey] = useState("");
   const [chatModel, setChatModel] = useState("");
   const [embeddingModel, setEmbeddingModel] = useState("");
+  const [embeddingBackend, setEmbeddingBackend] = useState("auto");
+  const [embeddingModelPath, setEmbeddingModelPath] = useState("BAAI/bge-m3");
   const [allowFake, setAllowFake] = useState(true);
+  const [aiFinalReport, setAiFinalReport] = useState(true);
+  const [aiQualityCheck, setAiQualityCheck] = useState(true);
   const [clearKey, setClearKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -893,9 +991,19 @@ function ApiSettingsPanel({
     const next = await api.llmSettings();
     setSettings(next);
     setBaseUrl(next.openai_base_url);
+    setWireApi(next.wire_api || "auto");
+    setAuthMode(next.auth_mode || "bearer");
+    setJsonMode(next.llm_json_mode || "auto");
+    setReasoningEffort(next.llm_reasoning_effort || "");
+    setRequestTimeout(String(next.llm_request_timeout_seconds || 240));
+    setMaxOutputTokens(String(next.llm_max_output_tokens || 4096));
     setChatModel(next.chat_model);
     setEmbeddingModel(next.embedding_model);
+    setEmbeddingBackend(next.embedding_backend || "auto");
+    setEmbeddingModelPath(next.embedding_model_path || "BAAI/bge-m3");
     setAllowFake(next.allow_fake_llm);
+    setAiFinalReport(next.book_analysis_ai_final_report !== false);
+    setAiQualityCheck(next.writer_ai_quality_check !== false);
     setApiKey("");
     setClearKey(false);
   };
@@ -917,10 +1025,20 @@ function ApiSettingsPanel({
     try {
       const result = await api.saveLlmSettings({
         openai_base_url: baseUrl.trim(),
+        wire_api: wireApi,
+        auth_mode: authMode,
+        llm_json_mode: jsonMode,
+        llm_reasoning_effort: reasoningEffort,
+        llm_request_timeout_seconds: Math.max(30, Number(requestTimeout) || 240),
+        llm_max_output_tokens: Math.max(256, Number(maxOutputTokens) || 4096),
         openai_api_key: apiKey.trim(),
         chat_model: chatModel.trim(),
         embedding_model: embeddingModel.trim(),
+        embedding_backend: embeddingBackend,
+        embedding_model_path: embeddingModelPath.trim(),
         allow_fake_llm: allowFake,
+        book_analysis_ai_final_report: aiFinalReport,
+        writer_ai_quality_check: aiQualityCheck,
         clear_api_key: clearKey
       });
       setSettings(result.settings);
@@ -973,7 +1091,28 @@ function ApiSettingsPanel({
             <span>兜底演示</span>
             <strong>{allowFake ? "开启" : "关闭"}</strong>
           </div>
+          <div>
+            <span>向量后端</span>
+            <strong>{status?.embedding_backend || embeddingBackend}</strong>
+          </div>
+          <div>
+            <span>请求协议</span>
+            <strong>{status?.wire_api || wireApi}</strong>
+          </div>
         </div>
+        {integrations && (
+          <div className="integrationGrid">
+            {integrations.integrations.map((item) => (
+              <div className={`integrationItem ${item.active ? "active" : ""}`} key={item.id}>
+                <span className="integrationDot" />
+                <div>
+                  <strong>{item.name}</strong>
+                  <small>{item.role} · {item.active ? "已启用" : item.available ? "可用" : "未安装"}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="providerGrid">
           {providerPresets.map((preset) => (
@@ -1003,8 +1142,56 @@ function ApiSettingsPanel({
         </div>
         <div className="settingsForm">
           <FormInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
+          <label className="field">
+            <span>Wire API</span>
+            <select value={wireApi} onChange={(event) => setWireApi(event.target.value)}>
+              <option value="auto">自动兼容</option>
+              <option value="responses">Responses API</option>
+              <option value="chat_completions">Chat Completions</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>认证方式</span>
+            <select value={authMode} onChange={(event) => setAuthMode(event.target.value)}>
+              <option value="bearer">Authorization Bearer</option>
+              <option value="api_key">api-key Header</option>
+              <option value="x_api_key">x-api-key Header</option>
+              <option value="both">同时发送</option>
+              <option value="none">无需认证（本地模型）</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>JSON 模式</span>
+            <select value={jsonMode} onChange={(event) => setJsonMode(event.target.value)}>
+              <option value="auto">自动降级</option>
+              <option value="native">原生 response_format</option>
+              <option value="prompt">仅提示词约束</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>推理强度</span>
+            <select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value)}>
+              <option value="">服务商默认</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <FormInput label="请求超时（秒）" value={requestTimeout} onChange={setRequestTimeout} />
+          <FormInput label="单轮最大输出 Token" value={maxOutputTokens} onChange={setMaxOutputTokens} />
           <FormInput label="Chat Model" value={chatModel} onChange={setChatModel} />
           <FormInput label="Embedding Model" value={embeddingModel} onChange={setEmbeddingModel} />
+          <label className="field">
+            <span>Embedding Backend</span>
+            <select value={embeddingBackend} onChange={(event) => setEmbeddingBackend(event.target.value)}>
+              <option value="auto">自动选择</option>
+              <option value="openai">OpenAI 兼容 API</option>
+              <option value="bge_m3">本地 BGE-M3</option>
+              <option value="hash_ngram">本地词法兜底</option>
+            </select>
+          </label>
+          <FormInput label="本地向量模型路径" value={embeddingModelPath} onChange={setEmbeddingModelPath} />
           <label className="field">
             <span>API Key</span>
             <input
@@ -1019,6 +1206,14 @@ function ApiSettingsPanel({
             <label>
               <input type="checkbox" checked={allowFake} onChange={(event) => setAllowFake(event.target.checked)} />
               未配置或失败时允许演示兜底
+            </label>
+            <label>
+              <input type="checkbox" checked={aiFinalReport} onChange={(event) => setAiFinalReport(event.target.checked)} />
+              全书末级报告使用 AI
+            </label>
+            <label>
+              <input type="checkbox" checked={aiQualityCheck} onChange={(event) => setAiQualityCheck(event.target.checked)} />
+              章节质检使用 AI
             </label>
             <label>
               <input type="checkbox" checked={clearKey} onChange={(event) => setClearKey(event.target.checked)} />
@@ -1080,7 +1275,10 @@ function BooksPanel({
         <div className="list">
           {books.map((item) => (
             <button key={item.id} className={selectedBookId === item.id ? "row active" : "row"} onClick={() => setSelectedBookId(item.id)}>
-              <strong>{item.title}</strong>
+              <span className="snapshotTitle">
+                <strong>{item.title}</strong>
+                {item.duplicate_of_id && <small className="dataKind failed">重复 #{item.duplicate_of_id}</small>}
+              </span>
               <span>{item.chapter_count} 章 · {item.word_count} 字 · {item.status}</span>
             </button>
           ))}
@@ -1104,7 +1302,7 @@ function BooksPanel({
                   <option value="standard">标准</option>
                   <option value="deep">深度</option>
                 </select>
-                <button className="primary" onClick={() => onAnalyze(book.id, analysisMode, analysisDepth)}>
+                <button className="primary" disabled={Boolean(book.duplicate_of_id)} onClick={() => onAnalyze(book.id, analysisMode, analysisDepth)}>
                   <Brain size={16} /> 开始拆书
                 </button>
                 <button className="secondary" onClick={() => onExport(book.id)}>
@@ -1112,6 +1310,30 @@ function BooksPanel({
                 </button>
               </div>
             </div>
+            {book.duplicate_of_id && (
+              <div className="sourceNotice failed">
+                <strong>重复内容</strong>
+                <span>该文件与书籍 #{book.duplicate_of_id} 的 SHA-256 相同，请在原始记录上分析。</span>
+              </div>
+            )}
+            {book.llm_mode === "demo" && (
+              <div className="sourceNotice sample">
+                <strong>演示分析</strong>
+                <span>这份报告由本地启发式兜底生成，不等同于真实模型精读结果。</span>
+              </div>
+            )}
+            {book.llm_mode === "api_partial" && (
+              <div className="sourceNotice imported">
+                <strong>部分 AI 分析</strong>
+                <span>章节与阶段由 API 模型分析；部分超时或高成本汇总步骤使用本地确定性归并，具体阶段已写入数据血缘。</span>
+              </div>
+            )}
+            {book.llm_mode === "legacy_unknown" && (
+              <div className="sourceNotice sample">
+                <strong>历史报告</strong>
+                <span>该分析生成于数据血缘上线之前，无法确认当时是 API 模型还是演示兜底；建议配置模型后重新分析原始记录。</span>
+              </div>
+            )}
             <Metrics items={[["章节", book.chapter_count], ["字数", book.word_count], ["状态", book.status]]} />
             <TextBlock title="全局总结" text={book.summary || "尚未生成全书总结。"} />
             <BookStyleOverview data={stylePayload} />
@@ -1150,7 +1372,7 @@ function BooksPanel({
                 <div className="searchResults">
                   {hits.map((hit, index) => (
                     <article key={index} className="hit">
-                      <small>{hit.metadata}</small>
+                      <small>{formatSearchMetadata(hit)}</small>
                       <p>{hit.content}</p>
                     </article>
                   ))}
@@ -1475,18 +1697,19 @@ function ChapterDeepAnalysis({ chapter }: { chapter?: Record<string, unknown> })
   );
 }
 
-function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
-  // 汇总所有平台的数据
+function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; overview: TrendOverview | null }) {
   const overviewData = useMemo(() => {
     if (!trends.length) return { platforms: [], categories: [], keywords: [], totalItems: 0, validTrends: [] };
 
-    // 过滤掉fallback快照和空数据
-    const validTrends = trends.filter(t =>
-      !t.source.includes('fallback') &&
-      t.items &&
-      Array.isArray(t.items) &&
-      t.items.length > 0
-    );
+    const previewData = trends.some((snapshot) => snapshot.source === "preview_market");
+    const latestBySource = new Map<string, TrendSnapshot>();
+    trends.forEach((snapshot) => {
+      const usableKind = previewData || !snapshot.data_kind || snapshot.data_kind === "live" || snapshot.data_kind === "imported";
+      if (usableKind && snapshot.status !== "failed" && snapshot.items?.length && !latestBySource.has(snapshot.source)) {
+        latestBySource.set(snapshot.source, snapshot);
+      }
+    });
+    const validTrends = Array.from(latestBySource.values());
 
     if (validTrends.length === 0) {
       return { platforms: [], categories: [], keywords: [], totalItems: 0, validTrends: [] };
@@ -1499,24 +1722,18 @@ function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
 
     validTrends.forEach(trend => {
       const items = trend.items || [];
-      totalItems += items.length;
-
-      // 统计平台
-      const platform = trend.source || '未知';
-      platformStats[platform] = (platformStats[platform] || 0) + items.length;
-
-      // 统计类型
-      const analysis = trend.analysis || {};
-      const categoryDist = (analysis.category_distribution || []) as any[];
-      categoryDist.forEach((cat: any) => {
-        const name = String(cat.name || '').trim();
-        const count = Number(cat.count || 0);
-        if (name && count > 0) {
-          categoryStats[name] = (categoryStats[name] || 0) + count;
-        }
+      items.forEach((item) => {
+        totalItems += 1;
+        const platform = item.platform || trend.platform || "未知平台";
+        const category = item.category || "未分类";
+        platformStats[platform] = (platformStats[platform] || 0) + 1;
+        categoryStats[category] = (categoryStats[category] || 0) + 1;
+        (item.tags || []).forEach((tag) => {
+          if (tag) keywordStats[tag] = (keywordStats[tag] || 0) + 1;
+        });
       });
 
-      // 统计关键词
+      const analysis = trend.analysis || {};
       const tagCloud = (analysis.tag_cloud || []) as any[];
       tagCloud.forEach((tag: any) => {
         const name = String(tag.name || '').trim();
@@ -1528,20 +1745,20 @@ function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
     });
 
     // 转换为数组并过滤0值
-    const platforms = Object.entries(platformStats)
+    const platforms = (overview?.platforms?.length ? overview.platforms : Object.entries(platformStats)
       .filter(([_, count]) => count > 0)
       .map(([name, count]) => ({
         name,
         count,
         percent: totalItems > 0 ? Math.round((count / totalItems) * 100) : 0
       }))
-      .sort((a, b) => b.count - a.count);
+      .sort((a, b) => b.count - a.count));
 
-    const categories = Object.entries(categoryStats)
+    const categories = (overview?.categories?.length ? overview.categories : Object.entries(categoryStats)
       .filter(([_, count]) => count > 0)
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count)
-      .slice(0, 15);
+      .slice(0, 15)).map((item) => ({ name: item.name, count: item.count }));
 
     const keywords = Object.entries(keywordStats)
       .filter(([_, count]) => count > 0)
@@ -1549,8 +1766,8 @@ function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
       .sort((a, b) => b.count - a.count)
       .slice(0, 20);
 
-    return { platforms, categories, keywords, totalItems, validTrends };
-  }, [trends]);
+    return { platforms, categories, keywords, totalItems: overview?.item_count ?? totalItems, validTrends };
+  }, [trends, overview]);
 
   const categoryRadarData = useMemo(() => {
     const top8 = overviewData.categories.slice(0, 8);
@@ -1572,23 +1789,21 @@ function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
     // 构建跨平台类型热力图
     const platformList = overviewData.platforms.slice(0, 8).map(p => p.name);
     const categoryList = overviewData.categories.slice(0, 8).map(c => c.name);
-    const data: Array<[number, number, number]> = [];
+    const counts = new Map<string, number>();
 
     overviewData.validTrends.forEach(trend => {
-      const platform = trend.source || '未知';
-      const pIdx = platformList.indexOf(platform);
-      if (pIdx === -1) return;
-
-      const categoryDist = ((trend.analysis?.category_distribution || []) as any[]);
-      categoryDist.forEach((cat: any) => {
-        const name = String(cat.name || '').trim();
-        const cIdx = categoryList.indexOf(name);
-        if (cIdx === -1) return;
-        const count = Number(cat.count || 0);
-        if (count > 0) {
-          data.push([pIdx, cIdx, count]);
-        }
+      (trend.items || []).forEach((item) => {
+        const platform = item.platform || trend.platform || "未知平台";
+        const category = item.category || "未分类";
+        if (!platformList.includes(platform) || !categoryList.includes(category)) return;
+        const key = `${platform}\u0000${category}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
       });
+    });
+    const data: Array<[number, number, number]> = [];
+    counts.forEach((count, key) => {
+      const [platform, category] = key.split("\u0000");
+      data.push([platformList.indexOf(platform), categoryList.indexOf(category), count]);
     });
 
     return { platforms: platformList, categories: categoryList, data };
@@ -1637,6 +1852,14 @@ function TrendsOverviewPanel({ trends }: { trends: TrendSnapshot[] }) {
           有效平台 {overviewData.validTrends.length} 个 · 共 {overviewData.totalItems} 条数据
         </span>
       </div>
+      {overview && (
+        <div className="sourceLedger" aria-label="趋势数据来源">
+          <span><b>{overview.data_kinds.live || 0}</b> 实时快照</span>
+          <span><b>{overview.data_kinds.imported || 0}</b> 导入快照</span>
+          <span><b>{overview.data_kinds.sample || 0}</b> 内置样本</span>
+          <span><b>{overview.data_kinds.failed || 0}</b> 失败记录</span>
+        </div>
+      )}
 
       <div className="trendMetrics">
         <div>
@@ -1729,6 +1952,7 @@ function TrendsPanel({
   setSelectedTrendId,
   detail,
   onFetch,
+  onFetchAll,
   onSeed,
   onCsv
 }: {
@@ -1737,6 +1961,7 @@ function TrendsPanel({
   setSelectedTrendId: (id: number) => void;
   detail: TrendSnapshot | null;
   onFetch: (source: string, url: string) => void;
+  onFetchAll: () => void;
   onSeed: () => void;
   onCsv: (file: File) => void;
 }) {
@@ -1755,14 +1980,13 @@ function TrendsPanel({
   // 准备图表数据 - 只显示当前选中平台的数据
   const platformData = useMemo(() => {
     if (!detail?.items || !Array.isArray(detail.items)) return [];
-    const currentPlatform = detail.source || '未知平台';
-    // 单个平台页面，只显示一个平台的数据
-    const total = detail.items.length;
-    return [{
-      name: currentPlatform,
-      count: total,
-      percent: 100
-    }];
+    const counts = new Map<string, number>();
+    detail.items.forEach((item) => {
+      const platform = item.platform || detail.platform || "未知平台";
+      counts.set(platform, (counts.get(platform) || 0) + 1);
+    });
+    const total = Math.max(1, detail.items.length);
+    return Array.from(counts.entries()).map(([name, count]) => ({ name, count, percent: Math.round(count / total * 100) }));
   }, [detail]);
 
   const categoryChartData = useMemo(() => {
@@ -1812,16 +2036,7 @@ function TrendsPanel({
             <button
               className="primary"
               title="一键抓取所有主流平台"
-              onClick={async () => {
-                try {
-                  const response = await fetch('/api/trends/fetch-all', { method: 'POST' });
-                  const result = await response.json();
-                  alert(`成功抓取 ${result.snapshots?.length || 0} 个平台！\n${result.message}`);
-                  window.location.reload();
-                } catch (e: any) {
-                  alert('抓取失败：' + e.message);
-                }
-              }}
+              onClick={onFetchAll}
             >
               <RefreshCw size={18} /> 抓取全部平台
             </button>
@@ -1912,7 +2127,11 @@ function TrendsPanel({
         <div className="list">
           {trends.map((item) => (
             <button key={item.id} className={selectedTrendId === item.id ? "row active" : "row"} onClick={() => setSelectedTrendId(item.id)}>
-              <strong>{item.source}</strong>
+              <span className="snapshotTitle">
+                <strong>{item.platform || item.source}</strong>
+                <small className={`dataKind ${item.data_kind || "legacy"}`}>{trendKindLabel(item.data_kind)}</small>
+              </span>
+              <span>{item.channel || item.source} · {item.item_count ?? item.items?.length ?? 0} 条</span>
               <span>{new Date(item.captured_at).toLocaleString()}</span>
             </button>
           ))}
@@ -1924,7 +2143,15 @@ function TrendsPanel({
           <>
             <div className="panelHead">
               <h2>趋势分析</h2>
-              <span className="muted">{detail.source} · {String(analysis.sample_size ?? detail.items?.length ?? 0)} 条</span>
+              <span className="muted">{detail.platform || detail.source} / {detail.channel || "榜单"} · {String(analysis.sample_size ?? detail.items?.length ?? 0)} 条</span>
+            </div>
+            <div className={`sourceNotice ${detail.data_kind || "legacy"}`}>
+              <strong>{trendKindLabel(detail.data_kind)}</strong>
+              <span>
+                {detail.status === "failed"
+                  ? String(analysis.note || "抓取失败，请检查来源或改用 CSV 导入。")
+                  : `解析器 ${detail.parser_version || "历史版本"} · 数据不会与内置样本混合统计`}
+              </span>
             </div>
             <div className="trendMetrics">
               <div>
@@ -2037,6 +2264,7 @@ function StudioPanel({
   market,
   board,
   characterTasks,
+  marathonJob,
   onCreate,
   onPolishMaterial,
   onMaterialPlan,
@@ -2047,6 +2275,9 @@ function StudioPanel({
   onSaveDraft,
   onContinue,
   onAutoWrite,
+  onStartMarathon,
+  onCancelMarathon,
+  onRetryMarathon,
   onDelete,
   onContext,
   onProjectSearch,
@@ -2073,6 +2304,7 @@ function StudioPanel({
   market: MarketReference | null;
   board: ProjectBoard | null;
   characterTasks: CharacterTaskBoard | null;
+  marathonJob: Job | null;
   onCreate: (payload: Partial<Project>) => void;
   onPolishMaterial: (payload: {
     material: string;
@@ -2113,6 +2345,9 @@ function StudioPanel({
     count?: number;
     user_direction?: string;
   }) => void;
+  onStartMarathon: (projectId: number, payload: NovelMarathonPayload) => void;
+  onCancelMarathon: (jobId: string) => void;
+  onRetryMarathon: (jobId: string) => void;
   onDelete: (projectId: number, chapterNo: number) => void;
   onContext: (projectId: number, chapterNo: number, direction: string) => Promise<ChapterContext | undefined> | void;
   onProjectSearch: (
@@ -2143,6 +2378,10 @@ function StudioPanel({
   const [presetId, setPresetId] = useState("");
   const [chapterNo, setChapterNo] = useState(1);
   const [continueCount, setContinueCount] = useState(3);
+  const [marathonTargetWords, setMarathonTargetWords] = useState(2_000_000);
+  const [marathonMinimumChapter, setMarathonMinimumChapter] = useState(650);
+  const [marathonMaxChapter, setMarathonMaxChapter] = useState(680);
+  const [marathonAuditEvery, setMarathonAuditEvery] = useState(20);
   const [memory, setMemory] = useState<ProjectMemory | null>(null);
   const [memoryQuery, setMemoryQuery] = useState("");
   const [memoryHits, setMemoryHits] = useState<ProjectSearchHit[]>([]);
@@ -2176,6 +2415,8 @@ function StudioPanel({
     `规划规模：约 ${targetWords} 字，${chapterCount} 章，平均每章约 ${avgChapterWords} 字。`,
     "章节结构：每3-8章一个小故事，每15-30章一个大故事；持续更新事实、伏笔、人物状态和关系账本。"
   ].filter(Boolean).join("\n");
+  const marathonCheckpoint = marathonJob?.checkpoint ?? {};
+  const marathonActive = Boolean(marathonJob && ["queued", "running"].includes(marathonJob.status));
   const materialPayload = () => ({
     material: [
       usableMaterial,
@@ -2215,6 +2456,18 @@ function StudioPanel({
   };
 
   useEffect(() => {
+    if (!project?.id) return;
+    const projectTarget = Math.max(10_000, Number(project.target_words || 2_000_000));
+    const estimatedChapters = Math.max(1, Math.ceil(projectTarget / 3000));
+    const checkpointTarget = Number(marathonCheckpoint.target_words ?? 0);
+    const checkpointMinimum = Number(marathonCheckpoint.minimum_chapter ?? 0);
+    const checkpointMaximum = Number(marathonCheckpoint.max_chapter ?? 0);
+    setMarathonTargetWords(checkpointTarget || projectTarget);
+    setMarathonMinimumChapter(checkpointMinimum || estimatedChapters);
+    setMarathonMaxChapter(checkpointMaximum || Math.max(estimatedChapters + 30, estimatedChapters));
+  }, [project?.id, marathonJob?.id]);
+
+  useEffect(() => {
     if (!project?.id) {
       setMemory(null);
       setMemoryHits([]);
@@ -2246,6 +2499,18 @@ function StudioPanel({
 
   return (
     <section className="grid studio">
+      <label className="mobileProjectPicker">
+        <span>当前项目</span>
+        <select
+          value={selectedProjectId ?? ""}
+          onChange={(event) => event.target.value && setSelectedProjectId(Number(event.target.value))}
+        >
+          <option value="">选择项目</option>
+          {projects.map((item) => (
+            <option key={item.id} value={item.id}>{item.title}</option>
+          ))}
+        </select>
+      </label>
       <div className="panel">
         <div className="panelHead">
           <h2>项目</h2>
@@ -2446,11 +2711,42 @@ function StudioPanel({
                 <button className="secondary" onClick={() => onExport(project.id)}>
                   <Download size={16} /> 导出
                 </button>
-                <button className="danger textDanger" onClick={() => onDeleteProject(project.id)}>
+                <button
+                  className="danger textDanger"
+                  onClick={() => window.confirm(`确认删除项目《${project.title}》及其全部章节和记忆？`) && onDeleteProject(project.id)}
+                >
                   <Trash2 size={16} /> 删除项目
                 </button>
               </div>
             </div>
+            <MarathonControl
+              job={marathonJob}
+              board={board}
+              targetWords={marathonTargetWords}
+              minimumChapter={marathonMinimumChapter}
+              maxChapter={marathonMaxChapter}
+              auditEvery={marathonAuditEvery}
+              onTargetWords={setMarathonTargetWords}
+              onMinimumChapter={(value) => {
+                setMarathonMinimumChapter(value);
+                if (value > marathonMaxChapter) setMarathonMaxChapter(value);
+              }}
+              onMaxChapter={(value) => setMarathonMaxChapter(Math.max(marathonMinimumChapter, value))}
+              onAuditEvery={setMarathonAuditEvery}
+              onStart={() =>
+                onStartMarathon(project.id, {
+                  start_chapter: Math.max(1, Number(board?.metrics.next_chapter || chapterNo)),
+                  target_words: Math.max(10_000, marathonTargetWords),
+                  minimum_chapter: Math.max(1, marathonMinimumChapter),
+                  max_chapter: Math.max(marathonMinimumChapter, marathonMaxChapter),
+                  audit_every_chapters: Math.max(0, marathonAuditEvery),
+                  user_direction: direction
+                })
+              }
+              onCancel={() => marathonJob && onCancelMarathon(marathonJob.id)}
+              onRetry={() => marathonJob && onRetryMarathon(marathonJob.id)}
+              active={marathonActive}
+            />
             <div className="split">
               <TextBlock title="创作圣经" text={project.bible || "先生成创作圣经。"} />
               <TextBlock title="全书大纲" text={project.outline || "先生成全书大纲。"} />
@@ -2541,7 +2837,11 @@ function StudioPanel({
               >
                 上下文
               </button>
-              <button className="danger" onClick={() => onDelete(project.id, chapterNo)} title="删除本章">
+              <button
+                className="danger"
+                onClick={() => window.confirm(`确认删除第 ${chapterNo} 章及其事实、伏笔和质检记录？`) && onDelete(project.id, chapterNo)}
+                title="删除本章"
+              >
                 <Trash2 size={16} />
               </button>
             </div>
@@ -2599,7 +2899,18 @@ function StudioPanel({
                 <MiniTable title="伏笔账本" rows={memory.clues.slice(-12)} fields={["introduced_chapter", "status", "content"]} />
               </div>
             )}
-            {context && <JsonBlock title={`第${context.chapter_no}章上下文包`} data={context} />}
+            {context?.compiled_context && (
+              <div className="contextBudget">
+                <div className="sourceLedger">
+                  <span><b>{context.compiled_context.estimated_tokens}</b> 预计 token</span>
+                  <span><b>{context.compiled_context.token_budget}</b> 上限</span>
+                  <span><b>{context.compiled_context.manifest.filter((item) => item.included).length}</b> 已选资料</span>
+                  <span><b>{context.compiled_context.truncated ? "是" : "否"}</b> 发生裁剪</span>
+                </div>
+                <MiniTable title="上下文取材清单" rows={context.compiled_context.manifest} fields={["name", "included_chars", "priority", "truncated"]} />
+              </div>
+            )}
+            {context && <JsonBlock title={`第${context.chapter_no}章上下文包`} data={contextDisplayData(context)} />}
           </>
         ) : (
           <Empty text="创建或选择写作项目。" />
@@ -2780,17 +3091,176 @@ function WritingWorkflowReference() {
   );
 }
 
-function JobBanner({ job }: { job: Job }) {
+
+function MarathonControl({
+  job,
+  board,
+  targetWords,
+  minimumChapter,
+  maxChapter,
+  auditEvery,
+  onTargetWords,
+  onMinimumChapter,
+  onMaxChapter,
+  onAuditEvery,
+  onStart,
+  onCancel,
+  onRetry,
+  active
+}: {
+  job: Job | null;
+  board: ProjectBoard | null;
+  targetWords: number;
+  minimumChapter: number;
+  maxChapter: number;
+  auditEvery: number;
+  onTargetWords: (value: number) => void;
+  onMinimumChapter: (value: number) => void;
+  onMaxChapter: (value: number) => void;
+  onAuditEvery: (value: number) => void;
+  onStart: () => void;
+  onCancel: () => void;
+  onRetry: () => void;
+  active: boolean;
+}) {
+  const checkpoint = job?.checkpoint ?? {};
+  const completed = Number(checkpoint.completed_chapters ?? board?.metrics.draft_count ?? 0);
+  const currentChapter = Number(checkpoint.chapter_no ?? board?.metrics.next_chapter ?? 1);
+  const totalWords = Number(checkpoint.total_words ?? board?.metrics.total_words ?? 0);
+  const failures = Number(checkpoint.failure_count ?? 0);
+  const retryableTerminal = Boolean(
+    job && ["failed", "cancelled", "interrupted"].includes(job.status) && job.resumable !== false
+  );
   return (
-    <div className={job.status === "failed" ? "job failed" : "job"}>
+    <section className="marathonControl">
+      <div className="marathonHead">
+        <div>
+          <h3>长篇马拉松</h3>
+          <span>{job ? jobStatusLabel(job.status) : "未启动"}</span>
+        </div>
+        <div className="marathonActions">
+          {active ? (
+            <button className="iconButton" title="取消长篇任务" type="button" onClick={onCancel}>
+              <CircleStop size={17} />
+            </button>
+          ) : retryableTerminal ? (
+            <button className="iconButton" title="重试长篇任务" type="button" onClick={onRetry}>
+              <RotateCcw size={17} />
+            </button>
+          ) : (
+            <button className="primary" type="button" onClick={onStart}>
+              <PenLine size={16} /> 启动
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="marathonMetrics">
+        <span><b>{completed}</b> 已完成章节</span>
+        <span><b>{formatInteger(totalWords)}</b> 累计字数</span>
+        <span><b>{currentChapter}</b> 当前章节</span>
+        <span><b>{job?.attempts ?? 0}</b> 请求轮次</span>
+        <span><b>{failures}</b> 自动重试</span>
+        <span><b>{formatHeartbeat(job?.heartbeat_at)}</b> 最近心跳</span>
+      </div>
+      <div className="marathonProgress">
+        <progress value={job?.progress ?? board?.metrics.word_completion ?? 0} max={100} />
+        <span>{job?.progress ?? board?.metrics.word_completion ?? 0}%</span>
+      </div>
+      <div className="marathonFields">
+        <label>
+          <span>目标字数</span>
+          <input type="number" min={10000} step={10000} value={targetWords} disabled={active} onChange={(event) => onTargetWords(Number(event.target.value))} />
+        </label>
+        <label>
+          <span>最少章节</span>
+          <input type="number" min={1} max={2000} value={minimumChapter} disabled={active} onChange={(event) => onMinimumChapter(Number(event.target.value))} />
+        </label>
+        <label>
+          <span>最多章节</span>
+          <input type="number" min={minimumChapter} max={2000} value={maxChapter} disabled={active} onChange={(event) => onMaxChapter(Number(event.target.value))} />
+        </label>
+        <label>
+          <span>审计间隔</span>
+          <input type="number" min={0} max={100} value={auditEvery} disabled={active} onChange={(event) => onAuditEvery(Number(event.target.value))} />
+        </label>
+      </div>
+      {job?.error && ["failed", "interrupted"].includes(job.status) && (
+        <details className="jobError">
+          <summary>失败详情</summary>
+          <pre>{job.error}</pre>
+        </details>
+      )}
+    </section>
+  );
+}
+
+
+function JobBanner({ job, onCancel, onRetry }: { job: Job; onCancel: () => void; onRetry: () => void }) {
+  const terminal = ["done", "failed", "cancelled", "interrupted"].includes(job.status);
+  const completed = Number(job.checkpoint?.completed_chapters ?? 0);
+  const words = Number(job.checkpoint?.total_words ?? 0);
+  return (
+    <div className={job.status === "failed" || job.status === "interrupted" ? "job failed" : "job"}>
       <div>
-        <strong>{job.job_type}</strong>
+        <strong>{jobTypeLabel(job.job_type)}</strong>
         <span>{job.message}</span>
+        <small>
+          {completed ? `${completed} 章 · ${formatInteger(words)} 字 · ` : ""}
+          第 {job.attempts ?? 0} 次 · 心跳 {formatHeartbeat(job.heartbeat_at)}
+        </small>
       </div>
       <progress value={job.progress} max={100} />
       <span>{job.progress}%</span>
+      <div className="jobActions">
+        {!terminal && (
+          <button className="iconButton" title="取消任务" onClick={onCancel} type="button">
+            <CircleStop size={16} />
+          </button>
+        )}
+        {terminal && (job.status === "failed" || job.status === "cancelled" || job.status === "interrupted") && job.resumable !== false && (
+          <button className="iconButton" title="重试任务" onClick={onRetry} type="button">
+            <RotateCcw size={16} />
+          </button>
+        )}
+      </div>
     </div>
   );
+}
+
+
+function jobTypeLabel(value: string) {
+  return ({
+    novel_marathon: "长篇马拉松",
+    analyze_book: "分层拆书",
+    continue_writing: "连续写作",
+    auto_write: "自动写作",
+    trend_fetch: "趋势抓取"
+  } as Record<string, string>)[value] ?? value;
+}
+
+
+function jobStatusLabel(value: string) {
+  return ({
+    queued: "排队中",
+    running: "生成中",
+    done: "已完成",
+    failed: "失败",
+    cancelled: "已取消",
+    interrupted: "已中断"
+  } as Record<string, string>)[value] ?? value;
+}
+
+
+function formatInteger(value: number) {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString("zh-CN") : "0";
+}
+
+
+function formatHeartbeat(value?: string | null) {
+  if (!value) return "--";
+  const date = new Date(value.endsWith("Z") || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(date.getTime())) return "--";
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function FormInput({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
@@ -3346,6 +3816,36 @@ function tabTitle(tab: Tab) {
     quality: "AI质检",
     settings: "API配置"
   }[tab];
+}
+
+function trendKindLabel(kind?: string) {
+  switch (kind) {
+    case "live": return "实时抓取";
+    case "imported": return "导入数据";
+    case "sample": return "内置样本";
+    case "failed": return "抓取失败";
+    default: return "历史快照";
+  }
+}
+
+function formatSearchMetadata(hit: BookSearchHit) {
+  if (typeof hit.metadata === "string") return hit.metadata;
+  const citation = hit.citation;
+  if (citation) {
+    return `${hit.retrieval || "hybrid"} · 第${citation.chapter_id || "?"}章 · 片段${citation.chunk_id || "?"} · ${Number(hit.score || 0).toFixed(3)}`;
+  }
+  return Object.entries(hit.metadata || {}).map(([key, value]) => `${key}=${String(value)}`).join(" · ");
+}
+
+function contextDisplayData(context: ChapterContext) {
+  if (!context.compiled_context) return context;
+  return {
+    ...context,
+    compiled_context: {
+      ...context.compiled_context,
+      text: `[已编译 ${context.compiled_context.characters} 字，正文预览省略]`
+    }
+  };
 }
 
 function tabSubtitle(tab: Tab) {

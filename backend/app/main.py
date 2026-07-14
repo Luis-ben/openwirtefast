@@ -17,7 +17,15 @@ from .config import get_settings, llm_settings_payload, update_llm_settings
 from .database import get_session, init_db, session_scope
 from .graph import book_graph, project_graph, ranked_book_characters, ranked_book_relations
 from .graph_summary import summarize_factions
-from .jobs import create_job, update_job
+from .integrity import duplicate_groups, find_canonical_book, sha256_path
+from .integrations import integration_status
+from .jobs import (
+    create_durable_job,
+    request_job_cancellation,
+    retry_job,
+    start_job_workers,
+    stop_job_workers,
+)
 from .llm import LLMClient
 from .market import project_market_reference
 from .models import (
@@ -54,6 +62,7 @@ from .schemas import (
     JobRead,
     LlmSettingsUpdate,
     MaterialPolishRequest,
+    NovelMarathonRequest,
     ProjectMaterialPlanRequest,
     ProjectCreate,
     ProjectRead,
@@ -66,10 +75,9 @@ from .schemas import (
     TrendImportRequest,
     TrendMultiFetchRequest,
 )
-from .trends import fetch_multi_rank_metadata, fetch_rank_metadata, fetch_qidian_newsign, parse_csv_items, save_snapshot, seeded_trend_items
+from .trends import fetch_multi_rank_metadata, fetch_rank_metadata, fetch_qidian_newsign, is_valid_trend_payload, parse_csv_items, save_snapshot, seeded_trend_items
 from .utils import count_cjk_words, json_dumps, safe_json_loads
 from .writer import (
-    auto_write_pipeline,
     continue_writing,
     chapter_context_package,
     continuity_audit,
@@ -87,13 +95,19 @@ from .writer import (
     save_manual_draft,
     update_chapter_plan,
 )
+from .workflow_handlers import register_default_job_handlers
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_settings().ensure_dirs()
     init_db()
-    yield
+    register_default_job_handlers()
+    await start_job_workers()
+    try:
+        yield
+    finally:
+        await stop_job_workers()
 
 
 app = FastAPI(title="Booker AI Novel Studio", version="0.1.0", lifespan=lifespan)
@@ -112,6 +126,11 @@ def health() -> dict:
     return {"ok": True}
 
 
+@app.get("/api/system/integrations")
+def get_integration_status() -> dict:
+    return integration_status()
+
+
 @app.get("/api/llm/status")
 def llm_status() -> dict:
     return LLMClient().status()
@@ -127,9 +146,19 @@ def save_llm_settings(payload: LlmSettingsUpdate) -> dict:
     return update_llm_settings(
         openai_base_url=payload.openai_base_url,
         openai_api_key=payload.openai_api_key,
+        wire_api=payload.wire_api,
+        auth_mode=payload.auth_mode,
         chat_model=payload.chat_model,
+        llm_request_timeout_seconds=payload.llm_request_timeout_seconds,
+        llm_max_output_tokens=payload.llm_max_output_tokens,
+        llm_reasoning_effort=payload.llm_reasoning_effort,
+        llm_json_mode=payload.llm_json_mode,
         embedding_model=payload.embedding_model,
+        embedding_backend=payload.embedding_backend,
+        embedding_model_path=payload.embedding_model_path,
         allow_fake_llm=payload.allow_fake_llm,
+        book_analysis_ai_final_report=payload.book_analysis_ai_final_report,
+        writer_ai_quality_check=payload.writer_ai_quality_check,
         clear_api_key=payload.clear_api_key,
     )
 
@@ -179,12 +208,18 @@ async def upload_book(file: UploadFile = File(...), session: Session = Depends(g
 
         text = read_book_file(target)
         chapters = split_chapters(text)
+        content_sha256 = sha256_path(target)
     except HTTPException:
         target.unlink(missing_ok=True)
         raise
     except Exception as exc:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"文件解析失败：{exc}") from exc
+
+    canonical = find_canonical_book(session, content_sha256)
+    if canonical:
+        target.unlink(missing_ok=True)
+        return to_book_read(session, canonical, deduplicated=True)
 
     title = Path(safe_name).stem
     book = SourceBook(
@@ -194,6 +229,15 @@ async def upload_book(file: UploadFile = File(...), session: Session = Depends(g
         status="parsed",
         word_count=count_cjk_words(text),
         chapter_count=len(chapters),
+        content_sha256=content_sha256,
+        provenance_json=json_dumps(
+            {
+                "origin": "upload",
+                "parser_version": "book-parser-v2",
+                "filename": safe_name,
+                "content_sha256": content_sha256,
+            }
+        ),
     )
     session.add(book)
     session.commit()
@@ -218,6 +262,16 @@ async def upload_book(file: UploadFile = File(...), session: Session = Depends(g
 def list_books(session: Session = Depends(get_session)) -> List[BookRead]:
     books = session.exec(select(SourceBook).order_by(SourceBook.created_at.desc())).all()
     return [to_book_read(session, book) for book in books]
+
+
+@app.get("/api/books/duplicates")
+def list_duplicate_books(session: Session = Depends(get_session)) -> dict:
+    groups = duplicate_groups(session)
+    return {
+        "groups": groups,
+        "duplicate_count": sum(max(0, len(group["books"]) - 1) for group in groups),
+        "message": "重复内容只做标记，删除前请先确认保留哪份分析结果。",
+    }
 
 
 @app.get("/api/books/{book_id}")
@@ -310,13 +364,17 @@ async def analyze_book_endpoint(
     mode: str = Query(None, pattern="^(auto|long_context|layered|deep_layered)$"),
     depth: str = Query(None, pattern="^(fast|standard|deep)$"),
 ) -> JobRead:
-    async def runner(job_id: str) -> dict:
-        def progress(value: int, message: str) -> None:
-            update_job(job_id, progress=value, message=message)
-
-        return await analyze_book(book_id, progress, mode=mode, depth=depth)
-
-    job_id = await create_job("book_analysis", runner)
+    with session_scope() as session:
+        book = session.get(SourceBook, book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail="Book not found.")
+        if book.duplicate_of_id:
+            raise HTTPException(status_code=409, detail=f"该书与书籍 {book.duplicate_of_id} 内容重复，请分析原始记录。")
+    job_id = await create_durable_job(
+        "book_analysis",
+        {"book_id": book_id, "mode": mode, "depth": depth},
+        max_attempts=2,
+    )
     return get_job_read(job_id)
 
 
@@ -379,38 +437,67 @@ def get_job(job_id: str, session: Session = Depends(get_session)) -> JobRead:
     return to_job_read(job)
 
 
+@app.post("/api/jobs/{job_id}/cancel", response_model=JobRead)
+def cancel_job_endpoint(job_id: str) -> JobRead:
+    if not request_job_cancellation(job_id):
+        raise HTTPException(status_code=409, detail="任务不存在或已经结束。")
+    return get_job_read(job_id)
+
+
+@app.post("/api/jobs/{job_id}/retry", response_model=JobRead)
+def retry_job_endpoint(job_id: str) -> JobRead:
+    if not retry_job(job_id):
+        raise HTTPException(status_code=409, detail="任务当前不可重试。")
+    return get_job_read(job_id)
+
+
 @app.post("/api/trends/fetch")
 async def fetch_trends(payload: TrendFetchRequest = None, session: Session = Depends(get_session)) -> dict:
     payload = payload or TrendFetchRequest()
     try:
-        items = await fetch_rank_metadata(payload.source, payload.url)
-        snapshot = save_snapshot(session, payload.source, items)
-    except Exception as exc:
-        items = seeded_trend_items()
+        from .trends import fetch_rank_metadata_with_meta
+
+        items, provenance = await fetch_rank_metadata_with_meta(payload.source, payload.url, dynamic=payload.dynamic)
         snapshot = save_snapshot(
             session,
-            f"{payload.source}_fallback",
+            payload.source,
             items,
-            note=f"公开榜单抓取失败，已使用内置趋势样本。原因：{exc}",
+            data_kind="live",
+            provenance=provenance,
+        )
+    except Exception as exc:
+        snapshot = save_snapshot(
+            session,
+            payload.source,
+            [],
+            note=f"实时榜单抓取失败：{exc}",
+            data_kind="failed",
+            status="failed",
+            provenance={"source": payload.source, "error": str(exc), "dynamic": payload.dynamic},
         )
     return trend_snapshot_payload(snapshot)
 
 
 @app.post("/api/trends/fetch-all")
-async def fetch_all_trends(session: Session = Depends(get_session)) -> dict:
+async def fetch_all_trends(
+    payload: TrendMultiFetchRequest = None,
+    session: Session = Depends(get_session),
+) -> dict:
     """
     一键抓取所有主流平台趋势
     """
     from .trends import fetch_multi_rank_metadata, TREND_SOURCES
 
     # 获取所有平台列表
-    all_sources = list(TREND_SOURCES.keys())
+    payload = payload or TrendMultiFetchRequest()
+    all_sources = payload.sources or list(TREND_SOURCES.keys())
 
     # 并发抓取
     result = await fetch_multi_rank_metadata(
         sources=all_sources,
-        per_source_limit=30,
-        include_seed_fallback=True
+        per_source_limit=payload.per_source_limit,
+        include_seed_fallback=payload.include_seed_fallback,
+        dynamic=payload.dynamic,
     )
 
     # 保存每个平台的快照
@@ -424,16 +511,23 @@ async def fetch_all_trends(session: Session = Depends(get_session)) -> dict:
                 if getattr(item, 'source', None) == source
             ]
             if source_items:
-                snapshot = save_snapshot(session, source, source_items[:30])
+                snapshot = save_snapshot(
+                    session,
+                    source,
+                    source_items[: payload.per_source_limit],
+                    data_kind=status.get("data_kind", "live"),
+                    provenance=status.get("provenance", {"source": source}),
+                )
                 snapshots.append({
                     'id': snapshot.id,
                     'source': snapshot.source,
                     'count': len(source_items),
-                    'platform': status['platform']
+                    'platform': status['platform'],
+                    'data_kind': snapshot.data_kind,
                 })
 
     return {
-        'success': True,
+        'success': bool(snapshots),
         'snapshots': snapshots,
         'status': result.get('status', []),
         'total_items': len(result.get('items', [])),
@@ -443,13 +537,25 @@ async def fetch_all_trends(session: Session = Depends(get_session)) -> dict:
 
 @app.post("/api/trends/seed")
 def seed_trends(session: Session = Depends(get_session)) -> dict:
-    snapshot = save_snapshot(session, "seed_market_patterns", seeded_trend_items())
+    snapshot = save_snapshot(
+        session,
+        "seed_market_patterns",
+        seeded_trend_items(),
+        data_kind="sample",
+        provenance={"origin": "built_in_sample", "explicitly_requested": True},
+    )
     return trend_snapshot_payload(snapshot)
 
 
 @app.post("/api/trends/import")
 def import_trends(payload: TrendImportRequest, session: Session = Depends(get_session)) -> dict:
-    snapshot = save_snapshot(session, payload.source, payload.items)
+    snapshot = save_snapshot(
+        session,
+        payload.source,
+        payload.items,
+        data_kind="imported",
+        provenance={"origin": "manual_import"},
+    )
     return trend_snapshot_payload(snapshot)
 
 
@@ -462,15 +568,62 @@ async def import_trends_csv(file: UploadFile = File(...), session: Session = Dep
         raise HTTPException(status_code=413, detail=f"文件超过 {settings.max_upload_mb}MB 上限。")
     content = raw.decode("utf-8-sig", errors="ignore")
     items = parse_csv_items(content)
-    snapshot = save_snapshot(session, Path(file.filename or "trend.csv").stem, items)
+    snapshot = save_snapshot(
+        session,
+        Path(file.filename or "trend.csv").stem,
+        items,
+        data_kind="imported",
+        provenance={"origin": "csv_import", "filename": file.filename or "trend.csv"},
+    )
     return trend_snapshot_payload(snapshot)
 
 
 @app.get("/api/trends")
-def list_trends(session: Session = Depends(get_session)) -> List[dict]:
-    snapshots = session.exec(select(TrendSnapshot).order_by(TrendSnapshot.captured_at.desc())).all()
+def list_trends(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    session: Session = Depends(get_session),
+) -> List[dict]:
+    snapshots = session.exec(
+        select(TrendSnapshot).order_by(TrendSnapshot.captured_at.desc()).offset(offset).limit(limit)
+    ).all()
     # 返回包含items的完整数据，供总数据页面使用
     return [trend_snapshot_payload(snapshot, include_items=True) for snapshot in snapshots]
+
+
+@app.get("/api/trends/overview")
+def trends_overview(session: Session = Depends(get_session)) -> dict:
+    snapshots = session.exec(select(TrendSnapshot).order_by(TrendSnapshot.captured_at.desc())).all()
+    usable = [item for item in snapshots if item.status == "ok" and item.data_kind in {"live", "imported"} and item.item_count]
+    latest_by_source = {}
+    for snapshot in usable:
+        latest_by_source.setdefault(snapshot.source, snapshot)
+    items = []
+    for snapshot in latest_by_source.values():
+        items.extend(item for item in safe_json_loads(snapshot.raw_json, []) if is_valid_trend_payload(item))
+    platform_counts = {}
+    category_counts = {}
+    for item in items:
+        platform = str(item.get("platform") or "未知平台")
+        platform_counts[platform] = platform_counts.get(platform, 0) + 1
+        category = str(item.get("category") or "未分类")
+        category_counts[category] = category_counts.get(category, 0) + 1
+    total = max(1, len(items))
+    return {
+        "captured_at": now_utc().isoformat(),
+        "snapshot_count": len(latest_by_source),
+        "item_count": len(items),
+        "data_kinds": {kind: sum(1 for item in snapshots if item.data_kind == kind) for kind in ("live", "imported", "sample", "failed")},
+        "platforms": [
+            {"name": name, "count": count, "percent": round(count / total * 100, 1)}
+            for name, count in sorted(platform_counts.items(), key=lambda pair: pair[1], reverse=True)
+        ],
+        "categories": [
+            {"name": name, "count": count, "percent": round(count / total * 100, 1)}
+            for name, count in sorted(category_counts.items(), key=lambda pair: pair[1], reverse=True)[:30]
+        ],
+        "snapshots": [trend_snapshot_payload(item, include_items=False) for item in latest_by_source.values()],
+    }
 
 
 @app.get("/api/trends/{snapshot_id}")
@@ -642,49 +795,67 @@ async def continue_project(
 
 @app.post("/api/projects/{project_id}/continue-job", response_model=JobRead)
 async def continue_project_job(project_id: int, payload: ContinueWritingRequest) -> JobRead:
-    async def runner(job_id: str) -> dict:
-        with session_scope() as job_session:
-            drafts = []
-            for offset in range(payload.count):
-                chapter_no = payload.start_chapter + offset
-                update_job(
-                    job_id,
-                    progress=min(95, int(offset / max(1, payload.count) * 90) + 5),
-                    message=f"正在生成第 {chapter_no} 章",
-                )
-                generated = await continue_writing(job_session, project_id, chapter_no, 1, payload.user_direction)
-                drafts.extend(generated)
-            return {"project_id": project_id, "drafts": [to_draft_read(draft).model_dump() for draft in drafts]}
-
-    job_id = await create_job("continue_writing", runner)
+    job_id = await create_durable_job(
+        "continue_writing",
+        {"project_id": project_id, **payload.model_dump()},
+        max_attempts=2,
+    )
     return get_job_read(job_id)
+
+
+@app.post("/api/projects/{project_id}/marathon-job", response_model=JobRead)
+async def start_project_marathon_job(
+    project_id: int,
+    payload: NovelMarathonRequest,
+    session: Session = Depends(get_session),
+) -> JobRead:
+    project = session.get(WritingProject, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    active_jobs = session.exec(
+        select(Job).where(
+            Job.job_type == "novel_marathon",
+            Job.status.in_(["queued", "running"]),
+        )
+    ).all()
+    for job in active_jobs:
+        existing_payload = safe_json_loads(job.payload_json, {})
+        if int(existing_payload.get("project_id") or 0) == project_id:
+            return to_job_read(job)
+
+    values = payload.model_dump()
+    values["minimum_chapter"] = max(values["start_chapter"], values["minimum_chapter"])
+    values["max_chapter"] = max(values["minimum_chapter"], values["max_chapter"])
+    job_id = await create_durable_job(
+        "novel_marathon",
+        {"project_id": project_id, **values},
+        max_attempts=10000,
+    )
+    return get_job_read(job_id)
+
+
+@app.get("/api/projects/{project_id}/marathon-job", response_model=JobRead)
+def get_project_marathon_job(
+    project_id: int,
+    session: Session = Depends(get_session),
+) -> JobRead:
+    jobs = session.exec(
+        select(Job)
+        .where(Job.job_type == "novel_marathon")
+        .order_by(Job.created_at.desc())
+    ).all()
+    for job in jobs:
+        payload = safe_json_loads(job.payload_json, {})
+        if int(payload.get("project_id") or 0) == project_id:
+            return to_job_read(job)
+    raise HTTPException(status_code=404, detail="Marathon job not found.")
 
 
 @app.post("/api/projects/auto-write-job", response_model=JobRead)
 async def auto_write_job(payload: AutoWriteRequest) -> JobRead:
-    async def runner(job_id: str) -> dict:
-        def progress(value: int, message: str) -> None:
-            update_job(job_id, progress=value, message=message)
-
-        with session_scope() as job_session:
-            return await auto_write_pipeline(
-                job_session,
-                project_id=payload.project_id,
-                material=payload.material,
-                title_hint=payload.title_hint,
-                trend_snapshot_id=payload.trend_snapshot_id,
-                style_reference_book_id=payload.style_reference_book_id,
-                preset_id=payload.preset_id,
-                target_words=payload.target_words,
-                start_chapter=payload.start_chapter,
-                count=payload.count,
-                user_direction=payload.user_direction,
-                progress_cb=progress,
-            )
-
     if payload.project_id is None and len(payload.material.strip()) < 20:
         raise HTTPException(status_code=400, detail="新项目自动写作需要至少20字素材。")
-    job_id = await create_job("auto_write", runner)
+    job_id = await create_durable_job("auto_write", payload.model_dump(), max_attempts=2)
     return get_job_read(job_id)
 
 
@@ -818,6 +989,12 @@ async def audit_project(project_id: int, session: Session = Depends(get_session)
 
 @app.delete("/api/projects/{project_id}/chapters/{chapter_no}")
 def delete_project_chapter(project_id: int, chapter_no: int, session: Session = Depends(get_session)) -> dict:
+    active_job = _active_project_job(session, project_id)
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=f"项目任务 {active_job.id} 正在运行，请先取消任务再删除章节。",
+        )
     try:
         return delete_chapter(session, project_id, chapter_no)
     except ValueError:
@@ -826,13 +1003,30 @@ def delete_project_chapter(project_id: int, chapter_no: int, session: Session = 
 
 @app.delete("/api/projects/{project_id}")
 def delete_project_endpoint(project_id: int, session: Session = Depends(get_session)) -> dict:
+    active_job = _active_project_job(session, project_id)
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=f"项目任务 {active_job.id} 正在运行，请先取消任务再删除项目。",
+        )
     try:
         return delete_project(session, project_id)
     except ValueError:
         raise HTTPException(status_code=404, detail="Project not found.")
 
 
-def to_book_read(session: Session, book: SourceBook) -> BookRead:
+def _active_project_job(session: Session, project_id: int) -> Job | None:
+    jobs = session.exec(
+        select(Job).where(Job.status.in_(["queued", "running"])).order_by(Job.created_at.desc())
+    ).all()
+    for job in jobs:
+        payload = safe_json_loads(job.payload_json, {})
+        if int(payload.get("project_id") or 0) == project_id:
+            return job
+    return None
+
+
+def to_book_read(session: Session, book: SourceBook, deduplicated: bool = False) -> BookRead:
     style_profile = latest_style_profile_payload(session, book.id) or safe_json_loads(book.style_profile_json, {})
     return BookRead(
         id=book.id,
@@ -843,6 +1037,13 @@ def to_book_read(session: Session, book: SourceBook) -> BookRead:
         chapter_count=book.chapter_count,
         summary=book.summary,
         style_profile=style_profile,
+        content_sha256=book.content_sha256,
+        duplicate_of_id=book.duplicate_of_id,
+        deduplicated=deduplicated,
+        provenance=safe_json_loads(book.provenance_json, {}),
+        analysis_version=book.analysis_version,
+        analysis_mode=book.analysis_mode,
+        llm_mode=book.llm_mode,
     )
 
 
@@ -890,7 +1091,13 @@ def to_job_read(job: Job) -> JobRead:
         progress=job.progress,
         message=job.message,
         result=safe_json_loads(job.result_json, {}),
+        checkpoint=safe_json_loads(job.checkpoint_json, {}),
         error=job.error,
+        attempts=job.attempts,
+        max_attempts=job.max_attempts,
+        resumable=job.resumable,
+        cancel_requested=job.cancel_requested,
+        heartbeat_at=job.heartbeat_at.isoformat() if job.heartbeat_at else None,
     )
 
 
@@ -904,6 +1111,13 @@ def trend_snapshot_payload(snapshot: TrendSnapshot, include_items: bool = True) 
     payload = {
         "id": snapshot.id,
         "source": snapshot.source,
+        "platform": snapshot.platform,
+        "channel": snapshot.channel,
+        "data_kind": snapshot.data_kind,
+        "status": snapshot.status,
+        "item_count": snapshot.item_count,
+        "parser_version": snapshot.parser_version,
+        "provenance": safe_json_loads(snapshot.provenance_json, {}),
         "captured_at": snapshot.captured_at.isoformat(),
         "analysis": safe_json_loads(snapshot.analysis_json, {}),
     }

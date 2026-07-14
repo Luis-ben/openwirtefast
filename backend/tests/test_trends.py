@@ -1,4 +1,5 @@
-from backend.app.trends import analyze_trend_items, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items
+from backend.app.trend_adapters import parse_with_adapter
+from backend.app.trends import analyze_trend_items, compare_trend_snapshots, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items
 
 
 def test_parse_csv_items():
@@ -39,6 +40,42 @@ def test_parse_generic_rank_sample():
     assert items[0].url == "https://example.com/book/1"
 
 
+def test_generic_parser_rejects_navigation_labels():
+    html = """
+    <ul>
+      <li><a href='/book/help'>帮助中心</a></li>
+      <li><a href='/book/rank'>月票榜</a></li>
+      <li><a href='/book/1'>风雪照夜行</a></li>
+    </ul>
+    """
+    items = parse_generic_rank(html, "https://example.com/rank")
+    assert [item.title for item in items] == ["风雪照夜行"]
+
+
+def test_platform_adapter_extracts_structured_metadata():
+    html = """
+    <div class='rank_d_list'>
+      <div class='rank_d_b_name'><a href='/book/1'>山河问道</a></div>
+      <div class='rank_d_b_cate'><a>作者甲</a><a>仙侠</a></div>
+      <div class='rank_d_b_info'>少年下山寻找旧案真相。</div>
+      <div class='rank_d_b_ticket'>热度 998</div>
+    </div>
+    """
+    items = parse_with_adapter("zongheng", html, "https://www.zongheng.com/rank.html")
+    assert items[0].title == "山河问道"
+    assert items[0].url == "https://www.zongheng.com/book/1"
+    assert items[0].intro == "少年下山寻找旧案真相。"
+
+
+def test_compare_trend_snapshots_tracks_new_and_rank_change():
+    previous = [{"title": "旧书", "platform": "平台甲", "rank": 1}, {"title": "同书", "platform": "平台甲", "rank": 4}]
+    current = [{"title": "同书", "platform": "平台甲", "rank": 2}, {"title": "新书", "platform": "平台甲", "rank": 1}]
+    delta = compare_trend_snapshots(previous, current)
+    assert delta["new_titles"] == ["新书"]
+    assert delta["dropped_titles"] == ["旧书"]
+    assert delta["rank_changes"][0]["change"] == 2
+
+
 def test_seeded_trend_items():
     items = seeded_trend_items()
     assert len(items) >= 30
@@ -54,7 +91,9 @@ def test_save_snapshot_note(tmp_path):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
-        snapshot = save_snapshot(session, "fallback", seeded_trend_items(), note="抓取失败")
+        snapshot = save_snapshot(session, "fallback", seeded_trend_items(), note="抓取失败", data_kind="sample")
         analysis = safe_json_loads(snapshot.analysis_json, {})
 
     assert analysis["note"] == "抓取失败"
+    assert snapshot.data_kind == "sample"
+    assert snapshot.item_count >= 30
