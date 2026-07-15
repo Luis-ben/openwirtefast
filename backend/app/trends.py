@@ -1,9 +1,11 @@
 import csv
 import io
+import ipaddress
 import re
 import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -166,14 +168,8 @@ TREND_SOURCES: Dict[str, Dict[str, str]] = {
 
 async def fetch_qidian_newsign() -> List[TrendItem]:
     settings = get_settings()
-    headers = {
-        "User-Agent": "Mozilla/5.0 BookerAI/1.0 metadata research",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-    }
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
-        response = await client.get(settings.qidian_newsign_url)
-        response.raise_for_status()
-        html = response.text
+    source_url = validate_trend_url("qidian_newsign", settings.qidian_newsign_url)
+    html = await _fetch_static_html("qidian_newsign", source_url)
     items = parse_qidian_rank(html, settings.qidian_newsign_url)
     if not items:
         raise RuntimeError("未能从榜单页解析到公开元数据，可使用 CSV/手动导入。")
@@ -194,22 +190,11 @@ async def fetch_rank_metadata_with_meta(
     url: Optional[str] = None,
     dynamic: bool = True,
 ) -> tuple[List[TrendItem], Dict[str, Any]]:
-    source_url = url or _default_rank_url(source)
+    source_url = validate_trend_url(source, url or _default_rank_url(source))
     settings = get_settings()
-    headers = {
-        "User-Agent": "Mozilla/5.0 BookerAI/1.0 metadata research",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-    }
     html = ""
     fetch_method = "httpx"
-    async with httpx.AsyncClient(
-        timeout=settings.trend_request_timeout_seconds,
-        follow_redirects=True,
-        headers=headers,
-    ) as client:
-        response = await client.get(source_url)
-        response.raise_for_status()
-        html = response.text
+    html = await _fetch_static_html(source, source_url)
     items = _parse_source_html(source, source_url, html)
     if not items and dynamic and settings.trend_dynamic_enabled:
         dynamic_html = await _fetch_dynamic_html(source_url)
@@ -228,6 +213,55 @@ async def fetch_rank_metadata_with_meta(
         "archive_path": archive_path,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def validate_trend_url(source: str, url: str) -> str:
+    meta = TREND_SOURCES.get(source)
+    if not meta:
+        raise ValueError(f"不支持的趋势来源：{source}")
+    target = urlparse(str(url or "").strip())
+    expected = urlparse(str(meta.get("url") or ""))
+    if target.scheme not in {"http", "https"} or not target.hostname:
+        raise ValueError("趋势地址必须是公开的 HTTP/HTTPS URL。")
+    if target.username or target.password:
+        raise ValueError("趋势地址不允许包含 URL 凭据。")
+    host = target.hostname.lower().rstrip(".")
+    expected_host = (expected.hostname or "").lower().rstrip(".")
+    expected_root = expected_host[4:] if expected_host.startswith("www.") else expected_host
+    if not expected_root or (host != expected_root and not host.endswith(f".{expected_root}")):
+        raise ValueError(f"趋势来源 {source} 只允许访问 {expected_host}。")
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        address = None
+    if address and (address.is_private or address.is_loopback or address.is_link_local or address.is_reserved):
+        raise ValueError("趋势地址不能指向私有或本机网络。")
+    return target.geturl()
+
+
+async def _fetch_static_html(source: str, url: str) -> str:
+    settings = get_settings()
+    headers = {
+        "User-Agent": "Mozilla/5.0 BookerAI/1.0 metadata research",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    current = validate_trend_url(source, url)
+    async with httpx.AsyncClient(
+        timeout=settings.trend_request_timeout_seconds,
+        follow_redirects=False,
+        headers=headers,
+    ) as client:
+        for _ in range(5):
+            response = await client.get(current)
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location", "")
+                if not location:
+                    response.raise_for_status()
+                current = validate_trend_url(source, urljoin(current, location))
+                continue
+            response.raise_for_status()
+            return response.text
+    raise RuntimeError("趋势地址重定向次数过多。")
 
 
 def _parse_source_html(source: str, source_url: str, html: str) -> List[TrendItem]:

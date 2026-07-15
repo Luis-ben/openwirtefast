@@ -4,21 +4,38 @@ from typing import Any, Dict, List, Optional, Set
 from sqlmodel import Session, select
 
 from .graph_analysis import analyze_social_graph
-from .models import Character, Clue, Fact, PlotArc, Relation, SceneCard
+from .models import Character, Clue, Fact, PlotArc, Relation, SceneCard, SourceBook
 
 
 def book_graph(session: Session, book_id: int, limit: int = 120) -> Dict[str, Any]:
-    characters = ranked_book_characters(session, book_id, limit=limit)
+    run_id = _active_book_run_id(session, book_id)
+    characters = ranked_book_characters(session, book_id, limit=limit, run_id=run_id)
     character_names = {character.name for character in characters}
-    relations = ranked_book_relations(session, book_id, character_names=character_names, limit=limit)
-    facts = session.exec(select(Fact).where(Fact.book_id == book_id).order_by(Fact.chapter_no, Fact.id).limit(limit)).all()
-    clues = session.exec(select(Clue).where(Clue.book_id == book_id).order_by(Clue.introduced_chapter, Clue.id).limit(limit)).all()
+    relations = ranked_book_relations(session, book_id, character_names=character_names, limit=limit, run_id=run_id)
+    fact_query = select(Fact).where(Fact.book_id == book_id)
+    clue_query = select(Clue).where(Clue.book_id == book_id)
+    if run_id:
+        fact_query = fact_query.where(Fact.analysis_run_id == run_id)
+        clue_query = clue_query.where(Clue.analysis_run_id == run_id)
+    facts = session.exec(fact_query.order_by(Fact.chapter_no, Fact.id).limit(limit)).all()
+    clues = session.exec(clue_query.order_by(Clue.introduced_chapter, Clue.id).limit(limit)).all()
     return _build_graph(characters=characters, relations=relations, facts=facts, clues=clues)
 
 
-def ranked_book_characters(session: Session, book_id: int, limit: int = 120) -> List[Character]:
-    characters = session.exec(select(Character).where(Character.book_id == book_id)).all()
-    relations = session.exec(select(Relation).where(Relation.book_id == book_id)).all()
+def ranked_book_characters(
+    session: Session,
+    book_id: int,
+    limit: int = 120,
+    run_id: Optional[str] = None,
+) -> List[Character]:
+    run_id = run_id if run_id is not None else _active_book_run_id(session, book_id)
+    character_query = select(Character).where(Character.book_id == book_id)
+    relation_query = select(Relation).where(Relation.book_id == book_id)
+    if run_id:
+        character_query = character_query.where(Character.analysis_run_id == run_id)
+        relation_query = relation_query.where(Relation.analysis_run_id == run_id)
+    characters = session.exec(character_query).all()
+    relations = session.exec(relation_query).all()
     degree: Counter[str] = Counter()
     for relation in relations:
         if _display_name_score(relation.source_name) > 0 and _display_name_score(relation.target_name) > 0:
@@ -48,8 +65,13 @@ def ranked_book_relations(
     book_id: int,
     character_names: Optional[Set[str]] = None,
     limit: int = 120,
+    run_id: Optional[str] = None,
 ) -> List[Relation]:
-    relations = session.exec(select(Relation).where(Relation.book_id == book_id)).all()
+    run_id = run_id if run_id is not None else _active_book_run_id(session, book_id)
+    query = select(Relation).where(Relation.book_id == book_id)
+    if run_id:
+        query = query.where(Relation.analysis_run_id == run_id)
+    relations = session.exec(query).all()
     character_names = character_names or set()
     filtered = [
         relation
@@ -72,6 +94,11 @@ def ranked_book_relations(
         reverse=True,
     )
     return filtered[:limit]
+
+
+def _active_book_run_id(session: Session, book_id: int) -> Optional[str]:
+    book = session.get(SourceBook, book_id)
+    return book.active_analysis_run_id if book else None
 
 
 def project_graph(session: Session, project_id: int, limit: int = 160) -> Dict[str, Any]:

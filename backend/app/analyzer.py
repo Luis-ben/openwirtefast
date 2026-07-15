@@ -8,6 +8,13 @@ import httpx
 from sqlmodel import Session, select
 from tenacity import RetryError
 
+from .analysis_runs import (
+    analysis_result_source,
+    complete_analysis_run,
+    fail_analysis_run,
+    prepare_analysis_run,
+    update_analysis_run,
+)
 from .analyzer_helpers import (
     chunk_text_smart,
     compute_text_hash,
@@ -22,6 +29,7 @@ from .config import get_settings
 from .llm import LLMClient
 from .models import (
     BookAnalysisReport,
+    AnalysisRun,
     Character,
     CharacterLedger,
     Chapter,
@@ -70,6 +78,161 @@ class AnalysisPlan:
     arc_chapters: int
     parallel_chunks: int
     long_context_chars: int
+
+
+def llm_analysis_status(llm: Any) -> Dict[str, Any]:
+    status_method = getattr(llm, "status", None)
+    if callable(status_method):
+        value = status_method()
+        if isinstance(value, dict):
+            return value
+    settings = getattr(llm, "settings", None)
+    return {
+        "mode": "api" if getattr(llm, "available", True) else "demo",
+        "chat_model": str(getattr(settings, "chat_model", "test-or-custom")),
+    }
+
+
+def finalize_analysis_result(
+    session: Session,
+    book: SourceBook,
+    run: AnalysisRun,
+    llm: LLMClient,
+    result: Dict[str, Any],
+    quality: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    payload = dict(result)
+    payload["analysis_run_id"] = run.id
+    status = llm_analysis_status(llm)
+    calls = status.get("analysis_calls", {}) if isinstance(status.get("analysis_calls"), dict) else {}
+    degraded = payload.get("degraded_stages", [])
+    degraded = list(degraded) if isinstance(degraded, list) else ([str(degraded)] if degraded else [])
+    if int(calls.get("fallback", 0) or 0) > 0:
+        degraded.append("llm_local_fallback")
+    if int(calls.get("parse_fallback", 0) or 0) > 0:
+        degraded.append("llm_json_parse_fallback")
+    if degraded:
+        payload["degraded_stages"] = list(dict.fromkeys(degraded))
+    payload["llm_usage"] = calls
+    source = analysis_result_source(status.get("mode", "unknown"), payload.get("degraded_stages"))
+    payload["result_source"] = source
+    activate_analysis_chapters(session, book.id, run.id)
+    complete_analysis_run(
+        session,
+        run,
+        book,
+        payload,
+        result_source=source,
+        quality=quality,
+    )
+    return payload
+
+
+def upsert_chapter_analysis_record(
+    session: Session,
+    run_id: str,
+    book_id: int,
+    chapter: Chapter,
+    data: Dict[str, Any],
+    quality: Optional[Dict[str, Any]] = None,
+    rendered_summary: Optional[str] = None,
+) -> ChapterAnalysis:
+    record = session.exec(
+        select(ChapterAnalysis).where(
+            ChapterAnalysis.run_id == run_id,
+            ChapterAnalysis.chapter_index == chapter.chapter_index,
+        )
+    ).first()
+    if record is None:
+        record = ChapterAnalysis(
+            book_id=book_id,
+            run_id=run_id,
+            chapter_id=chapter.id,
+            chapter_index=chapter.chapter_index,
+        )
+    record.title = chapter.title
+    record.story_summary = _analysis_field_text(data.get("summary") or data.get("chapter_summary"))
+    record.protagonist_emotion = _analysis_field_text(
+        data.get("protagonist_emotion") or data.get("character_moves")
+    )
+    record.worldbuilding = _analysis_field_text(data.get("worldbuilding") or data.get("world_rules"))
+    record.golden_finger = _analysis_field_text(data.get("golden_finger") or data.get("power_progress"))
+    record.author_style = _analysis_field_text(data.get("author_style") or data.get("style"))
+    record.skill_json = json_dumps(data.get("reusable_skill", {}))
+    record.quality_json = json_dumps(quality or {})
+    raw_payload = dict(data)
+    if rendered_summary is not None:
+        raw_payload["_rendered_summary"] = rendered_summary
+    record.raw_json = json_dumps(raw_payload)
+    record.updated_at = now_utc()
+    session.add(record)
+    return record
+
+
+def activate_analysis_chapters(session: Session, book_id: int, run_id: str) -> None:
+    records = session.exec(
+        select(ChapterAnalysis).where(
+            ChapterAnalysis.book_id == book_id,
+            ChapterAnalysis.run_id == run_id,
+        )
+    ).all()
+    by_index = {record.chapter_index: record for record in records}
+    chapters = session.exec(select(Chapter).where(Chapter.book_id == book_id)).all()
+    for chapter in chapters:
+        record = by_index.get(chapter.chapter_index)
+        if not record:
+            continue
+        raw = safe_json_loads(record.raw_json, {})
+        chapter.summary = str(raw.get("_rendered_summary") or record.story_summary or "")[:5000]
+        chapter.word_count = count_cjk_words(chapter.content or "")
+        session.add(chapter)
+
+
+def _analysis_field_text(value: Any) -> str:
+    if isinstance(value, (dict, list)):
+        return json_dumps(value)[:5000]
+    return str(value or "")[:5000]
+
+
+def analysis_chunks_for_chapter(
+    session: Session,
+    *,
+    book_id: int,
+    run_id: str,
+    chapter: Chapter,
+    parts: List[str],
+    start_index: int,
+    summary: str,
+) -> List[Chunk]:
+    existing = session.exec(
+        select(Chunk).where(
+            Chunk.book_id == book_id,
+            Chunk.analysis_run_id == run_id,
+            Chunk.chapter_id == chapter.id,
+        )
+    ).all()
+    by_hash: Dict[str, List[Chunk]] = {}
+    for chunk in existing:
+        digest = chunk.content_sha256 or compute_text_hash(chunk.content or "")
+        by_hash.setdefault(digest, []).append(chunk)
+
+    result: List[Chunk] = []
+    for offset, content in enumerate(parts, start=1):
+        digest = compute_text_hash(content)
+        matches = by_hash.get(digest, [])
+        chunk = matches.pop(0) if matches else Chunk(
+            book_id=book_id,
+            analysis_run_id=run_id,
+            chapter_id=chapter.id,
+            chunk_index=start_index + offset,
+            content=content,
+        )
+        chunk.chunk_index = start_index + offset
+        chunk.summary = _first_line(summary)
+        chunk.content_sha256 = digest
+        session.add(chunk)
+        result.append(chunk)
+    return result
 
 
 def build_analysis_plan(
@@ -163,11 +326,31 @@ def build_analysis_plan(
     )
 
 
+def prepare_book_analysis_run(
+    book_id: int,
+    mode: Optional[str] = None,
+    depth: Optional[str] = None,
+    run_id: Optional[str] = None,
+) -> str:
+    llm = LLMClient()
+    with session_for_analysis() as session:
+        book = session.get(SourceBook, book_id)
+        if not book:
+            raise ValueError("Book not found.")
+        chapters = session.exec(
+            select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.chapter_index)
+        ).all()
+        plan = build_analysis_plan(chapters, mode=mode, depth=depth, llm=llm)
+        run = prepare_analysis_run(session, book, asdict(plan), llm_analysis_status(llm), run_id=run_id)
+        return run.id
+
+
 async def analyze_book(
     book_id: int,
     progress_cb,
     mode: Optional[str] = None,
     depth: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     方案C混合拆书引擎
@@ -194,19 +377,26 @@ async def analyze_book(
 
         # 1.1 智能策略决策
         plan = build_analysis_plan(chapters, mode=mode, depth=depth, llm=llm)
+        run = prepare_analysis_run(session, book, asdict(plan), llm_analysis_status(llm), run_id=run_id)
+        update_analysis_run(
+            session,
+            run,
+            stage="structure",
+            progress=5,
+            checkpoint={
+                "analysis_run_id": run.id,
+                "total_chapters": len(chapters),
+                "completed_chapters": safe_json_loads(run.checkpoint_json, {}).get("completed_chapters", []),
+            },
+        )
         progress_cb(5, f"策略：{plan.mode} / {plan.depth} - {plan.reason}")
 
         # 1.2 代码级统计（无AI调用）
         code_stats = extract_code_level_stats(chapters)
         progress_cb(8, f"已分析 {code_stats['total_words']} 字，{code_stats['chapter_count']} 章")
 
-        # 1.3 清理旧数据
-        reset_book_analysis(session, book_id)
-        delete_book_fts(session, book_id)
-        # The job progress callback writes through a separate session. Release
-        # the FTS write lock before reporting progress or waiting on the model.
-        session.commit()
-        await memory.delete_book(book_id)
+        # 1.3 仅清理当前运行的可重建账本。历史成功版本保持可读。
+        reset_analysis_run_memory(session, book_id, run.id)
 
         if plan.mode == "deep_layered":
             return await analyze_book_deep_layered(
@@ -218,6 +408,7 @@ async def analyze_book(
                 llm=llm,
                 memory=memory,
                 progress_cb=progress_cb,
+                run=run,
             )
 
         if plan.mode == "long_context":
@@ -231,6 +422,7 @@ async def analyze_book(
                     llm=llm,
                     memory=memory,
                     progress_cb=progress_cb,
+                    run=run,
                 )
             except Exception as exc:
                 if not _should_fallback_from_long_context(exc):
@@ -242,6 +434,14 @@ async def analyze_book(
                     reason=f"长上下文单轮请求失败（{type(exc).__name__}），自动降级为分层分析",
                 )
                 progress_cb(13, "长上下文请求超时，已自动切换分层拆书")
+                run.mode = "layered"
+                update_analysis_run(
+                    session,
+                    run,
+                    stage="layered_fallback",
+                    progress=13,
+                    checkpoint={"long_context_fallback": type(exc).__name__},
+                )
 
         # ═══════════════════════════════════════════════
         # Layer 2: AI理解层
@@ -250,6 +450,15 @@ async def analyze_book(
         style_samples: List[Dict[str, Any]] = []
         all_chunks: List[Chunk] = []
         total = max(1, len(chapters))
+        existing_chapters = {
+            item.chapter_index: item
+            for item in session.exec(
+                select(ChapterAnalysis).where(
+                    ChapterAnalysis.book_id == book_id,
+                    ChapterAnalysis.run_id == run.id,
+                )
+            ).all()
+        }
 
         progress_cb(10, "开始AI分层拆书...")
 
@@ -265,71 +474,89 @@ async def analyze_book(
                 prefer_sentence_boundary=True
             )
 
-            # 代码启发式提示
-            heuristic_hints = extract_heuristic_hints(chapter_content, limit=30)
-
-            # AI并行分析
-            chunk_results = await analyze_chapter_chunks_v2(
-                llm=llm,
-                chapter=chapter,
-                chunks=chunks,
-                plan=plan,
-                heuristic_hints=heuristic_hints
-            )
-
-            # 代码去重
-            dedup_info = deduplicate_extractions(chunk_results)
+            existing_record = existing_chapters.get(chapter.chapter_index)
+            cached_card = safe_json_loads(existing_record.raw_json, {}) if existing_record else {}
+            if isinstance(cached_card, dict) and cached_card.get("summary"):
+                chapter_card = cached_card
+                chunk_results = [chapter_card for _ in chunks]
+            else:
+                heuristic_hints = extract_heuristic_hints(chapter_content, limit=30)
+                chunk_results = await analyze_chapter_chunks_v2(
+                    llm=llm,
+                    chapter=chapter,
+                    chunks=chunks,
+                    plan=plan,
+                    heuristic_hints=heuristic_hints,
+                )
+                dedup_info = deduplicate_extractions(chunk_results)
+                if len(chunk_results) == 1:
+                    raw_chapter_card = single_chunk_chapter_card(chapter, chunk_results[0])
+                else:
+                    raw_chapter_card = await reduce_chapter_card_v2(
+                        llm=llm,
+                        chapter=chapter,
+                        chunk_results=chunk_results,
+                        dedup_info=dedup_info,
+                        plan=plan,
+                    )
+                chapter_card = normalize_chapter_card(chapter, raw_chapter_card, chunk_results)
 
             # 持久化chunks
-            for chunk_idx, (content, data) in enumerate(zip(chunks, chunk_results)):
+            for data in chunk_results:
                 style_samples.append(data.get("style", {}))
                 persist_extractions(
                     session,
                     book_id=book_id,
                     project_id=None,
                     chapter_no=chapter.chapter_index,
-                    data=data
+                    analysis_run_id=run.id,
+                    data=data,
                 )
-                chunk_model = Chunk(
-                    book_id=book_id,
-                    chapter_id=chapter.id,
-                    chunk_index=len(all_chunks) + 1,
-                    content=content,
-                    summary=str(data.get("summary", "")),
-                )
-                session.add(chunk_model)
-                all_chunks.append(chunk_model)
-
-            session.commit()
-
-            # 2.2 Chapter级聚合。单片段章节已经有完整 AI 结果，无需再调用一次模型。
-            if len(chunk_results) == 1:
-                raw_chapter_card = single_chunk_chapter_card(chapter, chunk_results[0])
-            else:
-                raw_chapter_card = await reduce_chapter_card_v2(
-                    llm=llm,
-                    chapter=chapter,
-                    chunk_results=chunk_results,
-                    dedup_info=dedup_info,
-                    plan=plan
-                )
-            chapter_card = normalize_chapter_card(chapter, raw_chapter_card, chunk_results)
 
             style_samples.append(chapter_card.get("style", {}))
-            chapter.summary = format_chapter_card(chapter, chapter_card)
+            rendered_summary = format_chapter_card(chapter, chapter_card)
             chapter.word_count = count_cjk_words(chapter_content)
             session.add(chapter)
+            upsert_chapter_analysis_record(
+                session,
+                run.id,
+                book_id,
+                chapter,
+                chapter_card,
+                rendered_summary=rendered_summary,
+            )
+            all_chunks.extend(
+                analysis_chunks_for_chapter(
+                    session,
+                    book_id=book_id,
+                    run_id=run.id,
+                    chapter=chapter,
+                    parts=chunks,
+                    start_index=len(all_chunks),
+                    summary=rendered_summary,
+                )
+            )
             session.commit()
 
             chapter_cards.append({
                 "chapter_index": chapter.chapter_index,
                 "title": chapter.title,
                 "word_count": chapter.word_count,
-                "summary": chapter.summary,
+                "summary": rendered_summary,
                 "card": chapter_card,
             })
 
             progress_pct = min(75, 10 + int((idx + 1) / total * 65))
+            update_analysis_run(
+                session,
+                run,
+                stage="chapters",
+                progress=progress_pct,
+                checkpoint={
+                    "completed_chapters": [item["chapter_index"] for item in chapter_cards],
+                    "last_chapter": chapter.chapter_index,
+                },
+            )
             progress_cb(progress_pct, f"已完成 {idx + 1}/{total} 章 ({chapter.word_count}字)")
 
         # ═══════════════════════════════════════════════
@@ -337,11 +564,25 @@ async def analyze_book(
         # ═══════════════════════════════════════════════
         progress_cb(78, "构建向量索引...")
         await memory.add_chunks(session, all_chunks)
-        prune_book_extractions(session, book_id)
+        prune_book_extractions(session, book_id, analysis_run_id=run.id)
 
         # 2.3 Arc级递归总结
         progress_cb(82, "合成阶段剧情卡...")
-        first_level_arcs, final_arcs = await synthesize_arc_hierarchy(llm, chapter_cards, plan)
+        staged = safe_json_loads(run.result_json, {})
+        if isinstance(staged.get("first_level_arcs"), list) and isinstance(staged.get("final_arcs"), list):
+            first_level_arcs = staged["first_level_arcs"]
+            final_arcs = staged["final_arcs"]
+        else:
+            first_level_arcs, final_arcs = await synthesize_arc_hierarchy(llm, chapter_cards, plan)
+            staged.update({"first_level_arcs": first_level_arcs, "final_arcs": final_arcs})
+            run.result_json = json_dumps(staged)
+            update_analysis_run(
+                session,
+                run,
+                stage="arcs",
+                progress=88,
+                checkpoint={"arcs_completed": True},
+            )
 
         # 2.4 Book级报告生成
         progress_cb(90, "生成全书总结...")
@@ -354,7 +595,10 @@ async def analyze_book(
         )
         degraded_stages: List[str] = []
         fallback_report = heuristic_book_report(chapter_cards, first_level_arcs, style_samples, plan)
-        if get_settings().book_analysis_ai_final_report:
+        staged_report = safe_json_loads(run.result_json, {}).get("book_report_raw")
+        if isinstance(staged_report, dict) and staged_report.get("summary"):
+            report = staged_report
+        elif get_settings().book_analysis_ai_final_report:
             try:
                 report = await llm.chat_json(
                     SYSTEM_ANALYST,
@@ -370,6 +614,16 @@ async def analyze_book(
         else:
             report = fallback_report
             degraded_stages.append("book_report_local_reduce")
+        staged = safe_json_loads(run.result_json, {})
+        staged["book_report_raw"] = report
+        run.result_json = json_dumps(staged)
+        update_analysis_run(
+            session,
+            run,
+            stage="book_report_received",
+            progress=94,
+            checkpoint={"book_report_received": True},
+        )
         if degraded_stages:
             warnings = report.get("analysis_warnings", [])
             warnings = warnings if isinstance(warnings, list) else [str(warnings)]
@@ -382,7 +636,7 @@ async def analyze_book(
         report_style.update(merged_style)
 
         # 保存结果
-        book.summary = str(report.get("summary", ""))
+        summary = str(report.get("summary", ""))
         style_payload = report_style
         style_payload.update(normalize_story_skill_payload(report, chapter_cards, plan))
         style_payload.update({
@@ -396,25 +650,35 @@ async def analyze_book(
             "degraded_stages": degraded_stages,
         })
 
-        book.style_profile_json = json_dumps(style_payload)
-        book.status = "analyzed"
-        book.chapter_count = len(chapters)
-        book.word_count = sum(ch.word_count for ch in chapters)
-        book.updated_at = now_utc()
-        session.add(book)
-        upsert_style_profile(session, book_id, style_payload, report.get("writing_lessons", []))
+        report_record = session.exec(
+            select(BookAnalysisReport).where(
+                BookAnalysisReport.book_id == book_id,
+                BookAnalysisReport.run_id == run.id,
+            )
+        ).first()
+        if report_record is None:
+            report_record = BookAnalysisReport(book_id=book_id, run_id=run.id, mode="layered")
+        report_record.summary = summary
+        report_record.author_style_json = json_dumps(report.get("style", {}))
+        report_record.reusable_skill_json = json_dumps(style_payload.get("reusable_skill", {}))
+        report_record.quality_json = json_dumps(report.get("quality", {}))
+        report_record.raw_json = json_dumps(report)
+        report_record.updated_at = now_utc()
+        session.add(report_record)
+        upsert_style_profile(session, book_id, style_payload, report.get("writing_lessons", []), run_id=run.id)
         session.commit()
 
-        progress_cb(100, f"拆书完成！共 {book.word_count} 字")
+        progress_cb(100, f"拆书完成！共 {code_stats['total_words']} 字")
 
-        return {
+        result = {
             "book_id": book.id,
-            "summary": book.summary,
+            "summary": summary,
             "style_profile": style_payload,
             "code_stats": code_stats,
             "analysis_strategy": asdict(plan),
             "degraded_stages": degraded_stages,
         }
+        return finalize_analysis_result(session, book, run, llm, result)
 
 
 async def finalize_layered_from_checkpoint(
@@ -570,24 +834,38 @@ async def analyze_book_long_context(
     llm: LLMClient,
     memory: MemoryIndex,
     progress_cb,
+    run: AnalysisRun,
 ) -> Dict[str, Any]:
     """Analyze a book with one long-context editorial pass, then persist the same artifacts as layered mode."""
     progress_cb(12, "使用长上下文精读整书...")
     source_payload = build_long_context_source(chapters, plan)
     prompt = build_long_context_book_prompt(book.title, source_payload, code_stats, plan)
-    report = await llm.chat_json(
-        SYSTEM_ANALYST,
-        prompt,
-        fallback=heuristic_long_context_report(book.title, chapters, code_stats, plan),
-        temperature=0.25,
-    )
+    staged_result = safe_json_loads(run.result_json, {}).get("long_context_raw")
+    if isinstance(staged_result, dict) and staged_result:
+        report = staged_result
+        progress_cb(20, "复用已完成的长上下文模型结果")
+    else:
+        report = await llm.chat_json(
+            SYSTEM_ANALYST,
+            prompt,
+            fallback=heuristic_long_context_report(book.title, chapters, code_stats, plan),
+            temperature=0.25,
+        )
+        run.result_json = json_dumps({"long_context_raw": report})
+        update_analysis_run(
+            session,
+            run,
+            stage="long_context_received",
+            progress=45,
+            checkpoint={"long_context_received": True},
+        )
 
     progress_cb(48, "整理长上下文拆书结果...")
     chapter_payloads = _chapter_payload_map(report.get("chapters", []))
     chapter_cards: List[Dict[str, Any]] = []
     for chapter in chapters:
         payload = chapter_payloads.get(chapter.chapter_index, {})
-        chapter.summary = format_long_context_chapter_summary(chapter, payload)
+        rendered_summary = format_long_context_chapter_summary(chapter, payload)
         chapter.word_count = count_cjk_words(chapter.content or "")
         session.add(chapter)
         persist_extractions(
@@ -595,14 +873,23 @@ async def analyze_book_long_context(
             book_id=book.id,
             project_id=None,
             chapter_no=chapter.chapter_index,
+            analysis_run_id=run.id,
             data=payload,
+        )
+        upsert_chapter_analysis_record(
+            session,
+            run.id,
+            book.id,
+            chapter,
+            payload,
+            rendered_summary=rendered_summary,
         )
         chapter_cards.append(
             {
                 "chapter_index": chapter.chapter_index,
                 "title": chapter.title,
                 "word_count": chapter.word_count,
-                "summary": chapter.summary,
+                "summary": rendered_summary,
                 "card": payload,
             }
         )
@@ -617,21 +904,32 @@ async def analyze_book_long_context(
             overlap=plan.chunk_overlap,
             prefer_sentence_boundary=True,
         )
-        for content in parts:
-            chunk_model = Chunk(
+        chunks.extend(
+            analysis_chunks_for_chapter(
+                session,
                 book_id=book.id,
-                chapter_id=chapter.id,
-                chunk_index=len(chunks) + 1,
-                content=content,
-                summary=_first_line(chapter.summary),
+                run_id=run.id,
+                chapter=chapter,
+                parts=parts,
+                start_index=len(chunks),
+                summary=next(
+                    (item["summary"] for item in chapter_cards if item["chapter_index"] == chapter.chapter_index),
+                    "",
+                ),
             )
-            session.add(chunk_model)
-            chunks.append(chunk_model)
+        )
     session.commit()
     await memory.add_chunks(session, chunks)
 
     progress_cb(84, "写入人物、伏笔和风格档案...")
-    persist_extractions(session, book_id=book.id, project_id=None, chapter_no=None, data=report)
+    persist_extractions(
+        session,
+        book_id=book.id,
+        project_id=None,
+        chapter_no=None,
+        analysis_run_id=run.id,
+        data=report,
+    )
     style_payload = report.get("style", {}) if isinstance(report.get("style"), dict) else {}
     style_payload.update(normalize_story_skill_payload(report, chapter_cards, plan))
     style_payload.update(
@@ -655,24 +953,19 @@ async def analyze_book_long_context(
         }
     )
 
-    book.summary = str(report.get("summary") or report.get("book_summary") or "")
-    book.style_profile_json = json_dumps(style_payload)
-    book.status = "analyzed"
-    book.chapter_count = len(chapters)
-    book.word_count = sum(chapter.word_count for chapter in chapters)
-    book.updated_at = now_utc()
-    session.add(book)
-    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []))
+    summary = str(report.get("summary") or report.get("book_summary") or "")
+    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []), run_id=run.id)
     session.commit()
 
-    progress_cb(100, f"长上下文拆书完成！共 {book.word_count} 字")
-    return {
+    progress_cb(100, f"长上下文拆书完成！共 {code_stats['total_words']} 字")
+    result = {
         "book_id": book.id,
-        "summary": book.summary,
+        "summary": summary,
         "style_profile": style_payload,
         "code_stats": code_stats,
         "analysis_strategy": asdict(plan),
     }
+    return finalize_analysis_result(session, book, run, llm, result)
 
 
 async def analyze_book_deep_layered(
@@ -684,78 +977,123 @@ async def analyze_book_deep_layered(
     llm: LLMClient,
     memory: MemoryIndex,
     progress_cb,
+    run: AnalysisRun,
 ) -> Dict[str, Any]:
     progress_cb(10, "百万字深拆：章节精读启动...")
     chapter_cards: List[Dict[str, Any]] = []
     all_chunks: List[Chunk] = []
     total = max(1, len(chapters))
+    existing_chapters = {
+        item.chapter_index: item
+        for item in session.exec(
+            select(ChapterAnalysis).where(ChapterAnalysis.book_id == book.id, ChapterAnalysis.run_id == run.id)
+        ).all()
+    }
 
     for idx, chapter in enumerate(chapters):
         previous_context = "\n".join(_first_line(item.get("summary", "")) for item in chapter_cards[-3:])
-        data = await analyze_deep_chapter(llm, chapter, plan, previous_context)
-        quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
-        if not quality["ok"]:
-            data = await repair_analysis_once(
-                llm,
-                data,
-                quality,
-                build_deep_chapter_prompt(chapter, build_deep_chapter_source(chapter.content or "", plan), previous_context, extract_heuristic_hints(chapter.content or "", limit=24)),
-                heuristic_deep_chapter(chapter),
-            )
+        existing_record = existing_chapters.get(chapter.chapter_index)
+        existing_data = safe_json_loads(existing_record.raw_json, {}) if existing_record else {}
+        if isinstance(existing_data, dict) and existing_data.get("summary"):
+            data = existing_data
+            quality = safe_json_loads(existing_record.quality_json, {})
+            if not isinstance(quality, dict) or "ok" not in quality:
+                quality = analysis_quality_check(
+                    data,
+                    ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
+                )
+        else:
+            data = await analyze_deep_chapter(llm, chapter, plan, previous_context)
             quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
+            if not quality["ok"]:
+                data = await repair_analysis_once(
+                    llm,
+                    data,
+                    quality,
+                    build_deep_chapter_prompt(chapter, build_deep_chapter_source(chapter.content or "", plan), previous_context, extract_heuristic_hints(chapter.content or "", limit=24)),
+                    heuristic_deep_chapter(chapter),
+                )
+                quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
 
-        chapter.summary = format_deep_chapter_summary(chapter, data)
+        rendered_summary = format_deep_chapter_summary(chapter, data)
         chapter.word_count = count_cjk_words(chapter.content or "")
         session.add(chapter)
-        persist_extractions(session, book_id=book.id, project_id=None, chapter_no=chapter.chapter_index, data=data)
-        session.add(
-            ChapterAnalysis(
+        persist_extractions(
+            session,
+            book_id=book.id,
+            project_id=None,
+            chapter_no=chapter.chapter_index,
+            analysis_run_id=run.id,
+            data=data,
+        )
+        upsert_chapter_analysis_record(
+            session,
+            run.id,
+            book.id,
+            chapter,
+            data,
+            quality,
+            rendered_summary=rendered_summary,
+        )
+        parts = chunk_text_smart(
+            chapter.content or "",
+            max_chars=max(2600, plan.chunk_chars),
+            overlap=plan.chunk_overlap,
+            prefer_sentence_boundary=True,
+        )
+        all_chunks.extend(
+            analysis_chunks_for_chapter(
+                session,
                 book_id=book.id,
-                chapter_id=chapter.id,
-                chapter_index=chapter.chapter_index,
-                title=chapter.title,
-                story_summary=str(data.get("summary", "")),
-                protagonist_emotion=str(data.get("protagonist_emotion", "")),
-                worldbuilding=str(data.get("worldbuilding", "")),
-                golden_finger=str(data.get("golden_finger", "")),
-                author_style=str(data.get("author_style", "")),
-                skill_json=json_dumps(data.get("reusable_skill", {})),
-                quality_json=json_dumps(quality),
-                raw_json=json_dumps(data),
+                run_id=run.id,
+                chapter=chapter,
+                parts=parts,
+                start_index=len(all_chunks),
+                summary=rendered_summary,
             )
         )
-        for part in chunk_text_smart(chapter.content or "", max_chars=max(2600, plan.chunk_chars), overlap=plan.chunk_overlap, prefer_sentence_boundary=True):
-            chunk_model = Chunk(
-                book_id=book.id,
-                chapter_id=chapter.id,
-                chunk_index=len(all_chunks) + 1,
-                content=part,
-                summary=_first_line(chapter.summary),
-            )
-            session.add(chunk_model)
-            all_chunks.append(chunk_model)
 
         chapter_cards.append(
             {
                 "chapter_index": chapter.chapter_index,
                 "title": chapter.title,
                 "word_count": chapter.word_count,
-                "summary": chapter.summary,
+                "summary": rendered_summary,
                 "card": data,
                 "quality": quality,
             }
         )
         session.commit()
+        completed = [item["chapter_index"] for item in chapter_cards]
+        update_analysis_run(
+            session,
+            run,
+            stage="chapters",
+            progress=min(52, 10 + int((idx + 1) / total * 42)),
+            checkpoint={"completed_chapters": completed, "last_chapter": chapter.chapter_index},
+        )
         progress_cb(min(52, 10 + int((idx + 1) / total * 42)), f"章节精读 {idx + 1}/{total}")
 
     progress_cb(55, "百万字深拆：小故事合成...")
-    story_units = await synthesize_story_units(llm, session, book.id, chapter_cards, plan)
+    story_units = await synthesize_story_units(llm, session, book.id, chapter_cards, plan, run_id=run.id)
 
     progress_cb(68, "百万字深拆：分卷/大故事合成...")
-    volumes = await synthesize_volume_analyses(llm, session, book.id, story_units, plan)
+    volumes = await synthesize_volume_analyses(llm, session, book.id, story_units, plan, run_id=run.id)
 
     progress_cb(80, "百万字深拆：全书主编总审...")
-    report = await synthesize_deep_book_report(llm, book.title, chapter_cards, story_units, volumes, code_stats, plan)
+    staged_report = safe_json_loads(run.result_json, {}).get("deep_report_raw")
+    if isinstance(staged_report, dict) and staged_report.get("summary"):
+        report = staged_report
+    else:
+        report = await synthesize_deep_book_report(llm, book.title, chapter_cards, story_units, volumes, code_stats, plan)
+        run.result_json = json_dumps({"deep_report_raw": report})
+        update_analysis_run(
+            session,
+            run,
+            stage="book_report_received",
+            progress=85,
+            checkpoint={"book_report_received": True},
+        )
     report_quality = analysis_quality_check(
         report,
         ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
@@ -772,11 +1110,27 @@ async def analyze_book_deep_layered(
             report,
             ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
         )
+    run.result_json = json_dumps({"deep_report_raw": report})
+    update_analysis_run(
+        session,
+        run,
+        stage="book_report_validated",
+        progress=87,
+        checkpoint={"book_report_received": True},
+        quality=report_quality,
+    )
 
     progress_cb(88, "百万字深拆：写入账本和RAG...")
     await memory.add_chunks(session, all_chunks)
-    persist_extractions(session, book_id=book.id, project_id=None, chapter_no=None, data=report)
-    persist_editorial_ledgers(session, book.id, report)
+    persist_extractions(
+        session,
+        book_id=book.id,
+        project_id=None,
+        chapter_no=None,
+        analysis_run_id=run.id,
+        data=report,
+    )
+    persist_editorial_ledgers(session, book.id, report, run_id=run.id)
 
     story_units_payload = [unit.get("raw", unit) for unit in story_units]
     volumes_payload = [volume.get("raw", volume) for volume in volumes]
@@ -798,39 +1152,39 @@ async def analyze_book_deep_layered(
         }
     )
 
-    book.summary = str(report.get("summary", ""))
-    book.style_profile_json = json_dumps(style_payload)
-    book.status = "analyzed"
-    book.chapter_count = len(chapters)
-    book.word_count = sum(chapter.word_count for chapter in chapters)
-    book.updated_at = now_utc()
-    session.add(book)
-    session.add(
-        BookAnalysisReport(
+    summary = str(report.get("summary", ""))
+    report_record = session.exec(
+        select(BookAnalysisReport).where(BookAnalysisReport.book_id == book.id, BookAnalysisReport.run_id == run.id)
+    ).first()
+    if report_record is None:
+        report_record = BookAnalysisReport(
             book_id=book.id,
+            run_id=run.id,
             mode="deep_layered",
-            summary=book.summary,
-            story_overview_json=json_dumps(report.get("story_overview", {})),
-            protagonist_emotional_story_json=json_dumps(report.get("protagonist_emotional_story", {})),
-            worldbuilding_json=json_dumps(report.get("worldbuilding", {})),
-            golden_finger_json=json_dumps(report.get("golden_finger", {})),
-            author_style_json=json_dumps(report.get("author_style", {})),
-            reusable_skill_json=json_dumps(report.get("reusable_skill", {})),
-            quality_json=json_dumps(report_quality),
-            raw_json=json_dumps(report),
         )
-    )
-    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []))
+    report_record.summary = summary
+    report_record.story_overview_json = json_dumps(report.get("story_overview", {}))
+    report_record.protagonist_emotional_story_json = json_dumps(report.get("protagonist_emotional_story", {}))
+    report_record.worldbuilding_json = json_dumps(report.get("worldbuilding", {}))
+    report_record.golden_finger_json = json_dumps(report.get("golden_finger", {}))
+    report_record.author_style_json = json_dumps(report.get("author_style", {}))
+    report_record.reusable_skill_json = json_dumps(report.get("reusable_skill", {}))
+    report_record.quality_json = json_dumps(report_quality)
+    report_record.raw_json = json_dumps(report)
+    report_record.updated_at = now_utc()
+    session.add(report_record)
+    upsert_style_profile(session, book.id, style_payload, report.get("writing_lessons", []), run_id=run.id)
     session.commit()
 
-    progress_cb(100, f"百万字主编级深拆完成！共 {book.word_count} 字")
-    return {
+    progress_cb(100, f"百万字主编级深拆完成！共 {code_stats['total_words']} 字")
+    result = {
         "book_id": book.id,
-        "summary": book.summary,
+        "summary": summary,
         "style_profile": style_payload,
         "code_stats": code_stats,
         "analysis_strategy": asdict(plan),
     }
+    return finalize_analysis_result(session, book, run, llm, result, quality=report_quality)
 
 
 async def analyze_deep_chapter(
@@ -861,39 +1215,68 @@ async def synthesize_story_units(
     book_id: int,
     chapter_cards: List[Dict[str, Any]],
     plan: AnalysisPlan,
+    run_id: str = "",
 ) -> List[Dict[str, Any]]:
     group_size = max(3, min(10, plan.arc_chapters))
     units: List[Dict[str, Any]] = []
+    existing_units = {
+        item.unit_index: item
+        for item in session.exec(
+            select(StoryUnitAnalysis).where(
+                StoryUnitAnalysis.book_id == book_id,
+                StoryUnitAnalysis.run_id == (run_id or ""),
+            )
+        ).all()
+    }
     for unit_index, group in enumerate([chapter_cards[i : i + group_size] for i in range(0, len(chapter_cards), group_size)], start=1):
         start = to_int(group[0].get("chapter_index"), 1)
         end = to_int(group[-1].get("chapter_index"), start)
         prompt = build_story_unit_prompt(group, unit_index, start, end)
         fallback = heuristic_story_unit(group, unit_index, start, end)
-        data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
-        quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
-        if not quality["ok"]:
-            data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+        record = existing_units.get(unit_index)
+        cached = safe_json_loads(record.raw_json, {}) if record else {}
+        if isinstance(cached, dict) and cached.get("summary"):
+            data = cached
+            quality = safe_json_loads(record.quality_json, {})
+            if not isinstance(quality, dict) or "ok" not in quality:
+                quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
+        else:
+            data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
             quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
+            if not quality["ok"]:
+                data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+                quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
         data["chapter_start"] = to_int(data.get("chapter_start"), start)
         data["chapter_end"] = to_int(data.get("chapter_end"), end)
-        session.add(
-            StoryUnitAnalysis(
+        if record is None:
+            record = StoryUnitAnalysis(
                 book_id=book_id,
+                run_id=run_id or "",
                 unit_index=unit_index,
-                chapter_start=start,
-                chapter_end=end,
-                title=str(data.get("title", f"小故事{unit_index}")),
-                summary=str(data.get("summary", "")),
-                emotional_story=str(data.get("protagonist_emotion", "")),
-                worldbuilding=str(data.get("worldbuilding", "")),
-                golden_finger=str(data.get("golden_finger", "")),
-                skill_json=json_dumps(data.get("reusable_skill", {})),
-                quality_json=json_dumps(quality),
-                raw_json=json_dumps(data),
             )
-        )
+        record.chapter_start = start
+        record.chapter_end = end
+        record.title = str(data.get("title", f"小故事{unit_index}"))
+        record.summary = str(data.get("summary", ""))
+        record.emotional_story = _analysis_field_text(data.get("protagonist_emotion"))
+        record.worldbuilding = _analysis_field_text(data.get("worldbuilding"))
+        record.golden_finger = _analysis_field_text(data.get("golden_finger"))
+        record.skill_json = json_dumps(data.get("reusable_skill", {}))
+        record.quality_json = json_dumps(quality)
+        record.raw_json = json_dumps(data)
+        record.updated_at = now_utc()
+        session.add(record)
         units.append({"unit_index": unit_index, "chapter_start": start, "chapter_end": end, "summary": data.get("summary", ""), "raw": data, "quality": quality})
-    session.commit()
+        session.commit()
+        run = session.get(AnalysisRun, run_id) if run_id else None
+        if run:
+            update_analysis_run(
+                session,
+                run,
+                stage="story_units",
+                progress=min(67, 55 + int(unit_index / max(1, len(chapter_cards) / group_size) * 12)),
+                checkpoint={"completed_units": [item["unit_index"] for item in units]},
+            )
     return units
 
 
@@ -903,37 +1286,66 @@ async def synthesize_volume_analyses(
     book_id: int,
     story_units: List[Dict[str, Any]],
     plan: AnalysisPlan,
+    run_id: str = "",
 ) -> List[Dict[str, Any]]:
     units_per_volume = 4 if plan.depth == "deep" else 5
     volumes: List[Dict[str, Any]] = []
+    existing_volumes = {
+        item.volume_index: item
+        for item in session.exec(
+            select(VolumeAnalysis).where(
+                VolumeAnalysis.book_id == book_id,
+                VolumeAnalysis.run_id == (run_id or ""),
+            )
+        ).all()
+    }
     for volume_index, group in enumerate([story_units[i : i + units_per_volume] for i in range(0, len(story_units), units_per_volume)], start=1):
         start = to_int(group[0].get("chapter_start"), 1)
         end = to_int(group[-1].get("chapter_end"), start)
         prompt = build_volume_prompt(group, volume_index, start, end)
         fallback = heuristic_volume(group, volume_index, start, end)
-        data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
-        quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
-        if not quality["ok"]:
-            data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+        record = existing_volumes.get(volume_index)
+        cached = safe_json_loads(record.raw_json, {}) if record else {}
+        if isinstance(cached, dict) and cached.get("summary"):
+            data = cached
+            quality = safe_json_loads(record.quality_json, {})
+            if not isinstance(quality, dict) or "ok" not in quality:
+                quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
+        else:
+            data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
             quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
-        session.add(
-            VolumeAnalysis(
+            if not quality["ok"]:
+                data = await repair_analysis_once(llm, data, quality, prompt, fallback)
+                quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
+        if record is None:
+            record = VolumeAnalysis(
                 book_id=book_id,
+                run_id=run_id or "",
                 volume_index=volume_index,
-                chapter_start=start,
-                chapter_end=end,
-                title=str(data.get("title", f"分卷{volume_index}")),
-                summary=str(data.get("summary", "")),
-                protagonist_arc=str(data.get("protagonist_arc", "")),
-                world_arc=str(data.get("world_arc", "")),
-                golden_finger_arc=str(data.get("golden_finger_arc", "")),
-                skill_json=json_dumps(data.get("reusable_skill", {})),
-                quality_json=json_dumps(quality),
-                raw_json=json_dumps(data),
             )
-        )
+        record.chapter_start = start
+        record.chapter_end = end
+        record.title = str(data.get("title", f"分卷{volume_index}"))
+        record.summary = str(data.get("summary", ""))
+        record.protagonist_arc = _analysis_field_text(data.get("protagonist_arc"))
+        record.world_arc = _analysis_field_text(data.get("world_arc"))
+        record.golden_finger_arc = _analysis_field_text(data.get("golden_finger_arc"))
+        record.skill_json = json_dumps(data.get("reusable_skill", {}))
+        record.quality_json = json_dumps(quality)
+        record.raw_json = json_dumps(data)
+        record.updated_at = now_utc()
+        session.add(record)
         volumes.append({"volume_index": volume_index, "chapter_start": start, "chapter_end": end, "summary": data.get("summary", ""), "raw": data, "quality": quality})
-    session.commit()
+        session.commit()
+        run = session.get(AnalysisRun, run_id) if run_id else None
+        if run:
+            update_analysis_run(
+                session,
+                run,
+                stage="volumes",
+                progress=min(79, 68 + volume_index * 2),
+                checkpoint={"completed_volumes": [item["volume_index"] for item in volumes]},
+            )
     return volumes
 
 
@@ -1149,7 +1561,18 @@ async def repair_analysis_once(
     return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
 
 
-def persist_editorial_ledgers(session: Session, book_id: int, report: Dict[str, Any]) -> None:
+def persist_editorial_ledgers(
+    session: Session,
+    book_id: int,
+    report: Dict[str, Any],
+    run_id: str = "",
+) -> None:
+    for model in (CharacterLedger, ClueLedger):
+        existing = session.exec(
+            select(model).where(model.book_id == book_id, model.run_id == (run_id or ""))
+        ).all()
+        for record in existing:
+            session.delete(record)
     for item in report.get("characters", []) or []:
         if not isinstance(item, dict):
             continue
@@ -1159,6 +1582,7 @@ def persist_editorial_ledgers(session: Session, book_id: int, report: Dict[str, 
         session.add(
             CharacterLedger(
                 book_id=book_id,
+                run_id=run_id or "",
                 name=name,
                 role=str(item.get("role", "")),
                 desire=str(item.get("desire") or item.get("motivation") or ""),
@@ -1177,6 +1601,7 @@ def persist_editorial_ledgers(session: Session, book_id: int, report: Dict[str, 
         session.add(
             ClueLedger(
                 book_id=book_id,
+                run_id=run_id or "",
                 clue=clue[:260],
                 introduced_chapter=to_int(item.get("introduced_chapter"), 0) or None,
                 payoff_chapter=to_int(item.get("payoff_chapter") or item.get("resolved_chapter"), 0) or None,
@@ -2876,10 +3301,17 @@ def _prefer_existing(current: str, candidate: Any) -> str:
     return current_text
 
 
-def prune_book_extractions(session: Session, book_id: int) -> Dict[str, int]:
+def prune_book_extractions(
+    session: Session,
+    book_id: int,
+    analysis_run_id: Optional[str] = None,
+) -> Dict[str, int]:
     chapters = session.exec(select(Chapter).where(Chapter.book_id == book_id)).all()
     corpus = "\n".join(chapter.content for chapter in chapters)
-    characters = session.exec(select(Character).where(Character.book_id == book_id)).all()
+    character_query = select(Character).where(Character.book_id == book_id)
+    if analysis_run_id is not None:
+        character_query = character_query.where(Character.analysis_run_id == analysis_run_id)
+    characters = session.exec(character_query).all()
     kept_names = set()
     deleted_characters = 0
 
@@ -2893,7 +3325,10 @@ def prune_book_extractions(session: Session, book_id: int) -> Dict[str, int]:
         kept_names.add(character.name)
 
     deleted_relations = 0
-    relations = session.exec(select(Relation).where(Relation.book_id == book_id)).all()
+    relation_query = select(Relation).where(Relation.book_id == book_id)
+    if analysis_run_id is not None:
+        relation_query = relation_query.where(Relation.analysis_run_id == analysis_run_id)
+    relations = session.exec(relation_query).all()
     for relation in relations:
         if relation.source_name not in kept_names or relation.target_name not in kept_names:
             session.delete(relation)
@@ -2920,6 +3355,28 @@ def reset_book_analysis(session: Session, book_id: int) -> None:
         records = session.exec(select(model).where(model.book_id == book_id)).all()
         for record in records:
             session.delete(record)
+    session.commit()
+
+
+def reset_analysis_run_memory(session: Session, book_id: int, run_id: str) -> None:
+    """Clear mutable extraction rows for one retry while preserving completed layers."""
+    book = session.get(SourceBook, book_id)
+    for model in (Character, Relation, Fact, Clue):
+        query = select(model).where(model.book_id == book_id)
+        if book and book.active_analysis_run_id:
+            query = query.where(model.analysis_run_id == run_id)
+        else:
+            query = query.where(model.analysis_run_id.in_([run_id, ""]))
+        records = session.exec(query).all()
+        for record in records:
+            session.delete(record)
+    if not book or not book.active_analysis_run_id:
+        delete_book_fts(session, book_id)
+        stale_chunks = session.exec(
+            select(Chunk).where(Chunk.book_id == book_id, Chunk.analysis_run_id == "")
+        ).all()
+        for chunk in stale_chunks:
+            session.delete(chunk)
     session.commit()
 
 
@@ -3049,12 +3506,14 @@ def _find_character_by_name_or_alias(
     *,
     book_id: Optional[int],
     project_id: Optional[int],
+    analysis_run_id: str = "",
     name: str,
 ) -> Optional[Character]:
     existing = session.exec(
         select(Character).where(
             Character.book_id == book_id,
             Character.project_id == project_id,
+            Character.analysis_run_id == analysis_run_id,
             Character.name == name,
         )
     ).first()
@@ -3064,6 +3523,7 @@ def _find_character_by_name_or_alias(
         select(Character).where(
             Character.book_id == book_id,
             Character.project_id == project_id,
+            Character.analysis_run_id == analysis_run_id,
         )
     ).all()
     for candidate in candidates:
@@ -3080,12 +3540,14 @@ def _canonical_character_name(
     *,
     book_id: Optional[int],
     project_id: Optional[int],
+    analysis_run_id: str = "",
     name: str,
 ) -> str:
     character = _find_character_by_name_or_alias(
         session,
         book_id=book_id,
         project_id=project_id,
+        analysis_run_id=analysis_run_id,
         name=name,
     )
     return character.name if character else name
@@ -3120,6 +3582,7 @@ def _find_open_clue_reference(
     *,
     book_id: Optional[int],
     project_id: Optional[int],
+    analysis_run_id: str = "",
     references: List[str],
 ) -> Optional[Clue]:
     if not references:
@@ -3128,6 +3591,7 @@ def _find_open_clue_reference(
         select(Clue).where(
             Clue.book_id == book_id,
             Clue.project_id == project_id,
+            Clue.analysis_run_id == analysis_run_id,
             Clue.status == "open",
         )
     ).all()
@@ -3164,6 +3628,7 @@ def _supersede_fact_references(
     *,
     book_id: Optional[int],
     project_id: Optional[int],
+    analysis_run_id: str = "",
     chapter_no: Optional[int],
     references: List[str],
 ) -> None:
@@ -3173,6 +3638,7 @@ def _supersede_fact_references(
         select(Fact).where(
             Fact.book_id == book_id,
             Fact.project_id == project_id,
+            Fact.analysis_run_id == analysis_run_id,
             Fact.status == "active",
         )
     ).all()
@@ -3195,11 +3661,13 @@ def persist_extractions(
     book_id: int = None,
     project_id: int = None,
     chapter_no: int = None,
+    analysis_run_id: str = "",
     data: Dict[str, Any] = None,
     replace_chapter: bool = False,
     commit: bool = True,
 ) -> None:
     data = data or {}
+    analysis_run_id = analysis_run_id or ""
     if replace_chapter and project_id is not None and chapter_no is not None:
         clear_project_chapter_extractions(session, project_id, chapter_no)
     for item in data.get("characters", []) or []:
@@ -3214,6 +3682,7 @@ def persist_extractions(
                 session,
                 book_id=book_id,
                 project_id=project_id,
+                analysis_run_id=analysis_run_id,
                 name=name,
             )
             if existing:
@@ -3257,6 +3726,7 @@ def persist_extractions(
                     Character(
                         book_id=book_id,
                         project_id=project_id,
+                        analysis_run_id=analysis_run_id,
                         name=name,
                         role=item.get("role", ""),
                         motivation=item.get("motivation", ""),
@@ -3288,12 +3758,14 @@ def persist_extractions(
             session,
             book_id=book_id,
             project_id=project_id,
+            analysis_run_id=analysis_run_id,
             name=source,
         )
         target = _canonical_character_name(
             session,
             book_id=book_id,
             project_id=project_id,
+            analysis_run_id=analysis_run_id,
             name=target,
         )
         relation_type = str(item.get("type", item.get("relation_type", "")) or "关联")
@@ -3304,6 +3776,7 @@ def persist_extractions(
                 select(Relation).where(
                     Relation.book_id == book_id,
                     Relation.project_id == project_id,
+                    Relation.analysis_run_id == analysis_run_id,
                     Relation.source_name == source,
                     Relation.target_name == target,
                     Relation.relation_type == relation_type,
@@ -3320,6 +3793,7 @@ def persist_extractions(
                     Relation(
                         book_id=book_id,
                         project_id=project_id,
+                        analysis_run_id=analysis_run_id,
                         source_name=source,
                         target_name=target,
                         relation_type=relation_type,
@@ -3340,6 +3814,7 @@ def persist_extractions(
                 session,
                 book_id=book_id,
                 project_id=project_id,
+                analysis_run_id=analysis_run_id,
                 chapter_no=chapter_no,
                 references=supersedes,
             )
@@ -3348,6 +3823,7 @@ def persist_extractions(
                 select(Fact).where(
                     Fact.book_id == book_id,
                     Fact.project_id == project_id,
+                    Fact.analysis_run_id == analysis_run_id,
                     Fact.chapter_no == chapter_no,
                     Fact.content == content,
                 )
@@ -3357,6 +3833,7 @@ def persist_extractions(
                     Fact(
                         book_id=book_id,
                         project_id=project_id,
+                        analysis_run_id=analysis_run_id,
                         chapter_no=chapter_no,
                         fact_type=item.get("type", "general") if isinstance(item, dict) else "general",
                         content=content,
@@ -3388,6 +3865,7 @@ def persist_extractions(
                 session,
                 book_id=book_id,
                 project_id=project_id,
+                analysis_run_id=analysis_run_id,
                 references=references or ([content] if action == "open" else []),
             )
             if existing_open:
@@ -3405,6 +3883,7 @@ def persist_extractions(
                 select(Clue).where(
                     Clue.book_id == book_id,
                     Clue.project_id == project_id,
+                    Clue.analysis_run_id == analysis_run_id,
                     Clue.introduced_chapter == chapter_no,
                     Clue.content == content,
                 )
@@ -3414,6 +3893,7 @@ def persist_extractions(
                     Clue(
                         book_id=book_id,
                         project_id=project_id,
+                        analysis_run_id=analysis_run_id,
                         introduced_chapter=chapter_no,
                         resolved_chapter=chapter_no if action == "resolved" else None,
                         content=content,
@@ -3450,11 +3930,14 @@ def upsert_style_profile(
     book_id: int,
     style: Dict[str, Any],
     lessons: List[Any] = None,
+    run_id: str = "",
 ) -> StyleProfile:
     lessons = lessons or []
-    profile = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id)).first()
+    profile = session.exec(
+        select(StyleProfile).where(StyleProfile.book_id == book_id, StyleProfile.run_id == (run_id or ""))
+    ).first()
     if profile is None:
-        profile = StyleProfile(book_id=book_id)
+        profile = StyleProfile(book_id=book_id, run_id=run_id or "")
     profile.tone = str(style.get("tone", ""))
     profile.pacing = str(style.get("pacing", ""))
     profile.sentence = str(style.get("sentence", ""))

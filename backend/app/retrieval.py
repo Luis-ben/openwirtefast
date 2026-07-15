@@ -63,6 +63,7 @@ def search_chunks_fts(
     session: Session,
     query: str,
     book_id: Optional[int] = None,
+    analysis_run_id: Optional[str] = None,
     limit: int = 12,
 ) -> List[Dict[str, Any]]:
     if not query.strip() or not ensure_fts(session):
@@ -71,13 +72,23 @@ def search_chunks_fts(
     if not terms:
         return []
     match = " OR ".join(f'"{term.replace(chr(34), "")}"' for term in terms[:80])
-    sql = (
-        "SELECT chunk_id, book_id, chapter_id, content, bm25(chunk_fts, 0, 0, 1.0, 0.7) AS rank "
-        "FROM chunk_fts WHERE chunk_fts MATCH :match"
-    )
+    if analysis_run_id:
+        sql = (
+            "SELECT f.chunk_id, f.book_id, f.chapter_id, f.content, "
+            "bm25(chunk_fts, 0, 0, 1.0, 0.7) AS rank "
+            "FROM chunk_fts f JOIN chunk c ON c.id = CAST(f.chunk_id AS INTEGER) "
+            "WHERE chunk_fts MATCH :match AND c.analysis_run_id = :analysis_run_id"
+        )
+    else:
+        sql = (
+            "SELECT chunk_id, book_id, chapter_id, content, bm25(chunk_fts, 0, 0, 1.0, 0.7) AS rank "
+            "FROM chunk_fts WHERE chunk_fts MATCH :match"
+        )
     params: Dict[str, Any] = {"match": match}
+    if analysis_run_id:
+        params["analysis_run_id"] = analysis_run_id
     if book_id is not None:
-        sql += " AND book_id = :book_id"
+        sql += " AND f.book_id = :book_id" if analysis_run_id else " AND book_id = :book_id"
         params["book_id"] = book_id
     sql += " ORDER BY rank LIMIT :limit"
     params["limit"] = max(1, min(limit, 100))

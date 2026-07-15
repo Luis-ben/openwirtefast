@@ -29,8 +29,14 @@ if settings.database_url.startswith("sqlite"):
 
 def init_db() -> None:
     from . import models  # noqa: F401
+    from .backups import create_database_backup
     from .migrations import run_compat_migrations
 
+    if settings.backup_on_startup:
+        create_database_backup(
+            "startup",
+            minimum_interval_minutes=max(30, int(settings.backup_interval_hours) * 30),
+        )
     SQLModel.metadata.create_all(engine)
     run_compat_migrations(engine)
 

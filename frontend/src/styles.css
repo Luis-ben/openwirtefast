@@ -1172,6 +1172,144 @@ pre {
   border-left-color: var(--danger);
 }
 
+.analysisRuns {
+  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+  margin: 16px 0;
+  padding: 14px 0;
+}
+
+.sectionTitleRow,
+.analysisRunTitle,
+.analysisRunMeta {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sectionTitleRow {
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.sectionTitleRow h3 {
+  margin: 0;
+}
+
+.analysisRunList {
+  display: grid;
+}
+
+.analysisRunRow {
+  align-items: center;
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 72px;
+  padding: 10px 2px;
+}
+
+.analysisRunRow:first-child {
+  border-top: 0;
+}
+
+.analysisRunRow.active {
+  box-shadow: inset 3px 0 0 var(--primary);
+  padding-left: 10px;
+}
+
+.analysisRunMain {
+  min-width: 0;
+}
+
+.analysisRunTitle strong,
+.analysisRunMeta span,
+.runError {
+  overflow-wrap: anywhere;
+}
+
+.analysisRunMeta {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+.analysisRunMeta span + span::before {
+  color: var(--border-strong);
+  content: "·";
+  margin-right: 8px;
+}
+
+.runBadge {
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+}
+
+.runBadge.completed,
+.runBadge.source-api,
+.runBadge.active {
+  background: rgba(47, 133, 90, 0.12);
+  border-color: rgba(47, 133, 90, 0.28);
+  color: #287a54;
+}
+
+.runBadge.running {
+  background: rgba(42, 105, 164, 0.12);
+  border-color: rgba(42, 105, 164, 0.28);
+  color: #276899;
+}
+
+.runBadge.partial,
+.runBadge.source-partial,
+.runBadge.source-demo,
+.runBadge.source-local_fallback {
+  background: rgba(184, 120, 26, 0.12);
+  border-color: rgba(184, 120, 26, 0.3);
+  color: #9a641c;
+}
+
+.runBadge.failed,
+.runBadge.source-failed {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+  color: var(--danger);
+}
+
+.runProgress {
+  background: var(--surface-3);
+  height: 4px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+
+.runProgress span {
+  background: var(--primary);
+  display: block;
+  height: 100%;
+}
+
+.runError {
+  color: var(--danger);
+  font-size: 12px;
+  margin: 6px 0 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.secondary.compact {
+  min-height: 34px;
+  padding: 0 10px;
+}
+
 .sourceLedger {
   display: grid;
   gap: 8px;
@@ -1986,8 +2124,18 @@ textarea {
   flex: 0 0 84px;
 }
 
+.chapterWindowStat {
+  flex: 1 0 100%;
+}
+
 .chapterTools textarea {
   min-height: 54px;
+}
+
+.operationActions {
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
 }
 
 .projectList {
@@ -2633,6 +2781,15 @@ textarea {
   .actions > button,
   .actions > select {
     flex: 1 1 100%;
+  }
+
+  .analysisRunRow {
+    align-items: stretch;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .analysisRunRow .secondary.compact {
+    justify-self: start;
   }
 
   .marathonMetrics,

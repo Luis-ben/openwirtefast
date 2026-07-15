@@ -14,6 +14,8 @@ export type Book = {
   analysis_version?: string;
   analysis_mode?: string;
   llm_mode?: string;
+  active_analysis_run_id?: string | null;
+  analysis_result_source?: string;
 };
 
 export type BookSearchHit = {
@@ -28,6 +30,7 @@ export type BookSearchHit = {
 export type StyleProfile = {
   id: number;
   book_id: number;
+  run_id?: string;
   profile_type: string;
   tone: string;
   pacing: string;
@@ -39,6 +42,30 @@ export type StyleProfile = {
   reader_rewards: string[];
   lessons: string[];
   raw: Record<string, unknown>;
+};
+
+export type AnalysisRun = {
+  id: string;
+  book_id: number;
+  config_hash: string;
+  mode: string;
+  depth: string;
+  model: string;
+  provider_mode: string;
+  status: "running" | "partial" | "failed" | "completed" | string;
+  stage: string;
+  progress: number;
+  result_source: "api" | "demo" | "local_fallback" | "partial" | "failed" | string;
+  is_active: boolean;
+  reused_from_run_id?: string | null;
+  checkpoint: Record<string, unknown>;
+  quality: Record<string, unknown>;
+  error: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  result?: Record<string, unknown> | null;
 };
 
 export type BookSearchResult = {
@@ -189,6 +216,7 @@ export type Job = {
 export type NovelMarathonPayload = {
   start_chapter: number;
   target_words: number;
+  target_chapters?: number;
   minimum_chapter: number;
   max_chapter: number;
   audit_every_chapters: number;
@@ -269,9 +297,12 @@ export type Project = {
   requirements: string;
   taboo: string;
   target_words: number;
+  target_chapters: number;
   style_reference_book_id?: number | null;
   bible: string;
   outline: string;
+  plan_version?: number;
+  planning?: Record<string, unknown>;
   status: string;
 };
 
@@ -298,6 +329,9 @@ export type ChapterPlan = {
   arc: string;
   brief: string;
   detailed: string;
+  entry_state?: Record<string, unknown>;
+  exit_state?: Record<string, unknown>;
+  quality?: { score?: number; ok?: boolean; issues?: string[] };
   status: string;
 };
 
@@ -310,6 +344,7 @@ export type Draft = {
   summary: string;
   word_count: number;
   version: number;
+  generation?: Record<string, unknown>;
 };
 
 export type QualityReport = {
@@ -337,6 +372,12 @@ export type PlotArc = {
   goal: string;
   conflict: string;
   payoff: string;
+  summary?: string;
+  promise?: string;
+  escalation?: string;
+  emotional_turn?: string;
+  parent_title?: string;
+  plan_version?: number;
   status: string;
   order_index: number;
 };
@@ -353,8 +394,37 @@ export type SceneCard = {
   obstacle: string;
   conflict: string;
   turn: string;
+  outcome?: string;
   hook: string;
+  entry_state?: Record<string, unknown>;
+  exit_state?: Record<string, unknown>;
   status: string;
+};
+
+export type ProjectDetail = {
+  project: Project;
+  plans: ChapterPlan[];
+  drafts: Draft[];
+  reports: QualityReport[];
+  arcs: PlotArc[];
+  scenes: SceneCard[];
+  characters: Array<Record<string, unknown>>;
+  relations: Array<Record<string, unknown>>;
+  chapter_window?: {
+    start: number;
+    end: number;
+    latest: number;
+    limit: number;
+    has_older: boolean;
+  };
+};
+
+export type ProjectChapterDetail = {
+  chapter_no: number;
+  plan: ChapterPlan | null;
+  drafts: Draft[];
+  reports: QualityReport[];
+  scenes: SceneCard[];
 };
 
 export type ChapterContext = {
@@ -403,6 +473,51 @@ export type LlmStatus = {
   llm_reasoning_effort?: string;
   ok?: boolean;
   message?: string;
+  provider_metrics?: ProviderMetrics;
+};
+
+export type ProviderMetrics = {
+  request_count: number;
+  failure_count: number;
+  average_latency_ms: number;
+  endpoints: Record<string, number>;
+  statuses: Record<string, number>;
+  last_request: {
+    at?: string;
+    host?: string;
+    endpoint?: string;
+    status?: number;
+    latency_ms?: number;
+  };
+};
+
+export type SystemMetrics = {
+  api: {
+    captured_at: string;
+    request_count: number;
+    server_error_count: number;
+    average_latency_ms: number;
+    top_routes: Array<{ route: string; count: number }>;
+  };
+  provider: ProviderMetrics;
+  maintenance: {
+    trend?: Record<string, unknown>;
+    trend_interval_minutes?: number;
+    trend_sources?: string[];
+    backup_interval_hours?: number;
+    workers_running?: number;
+  };
+};
+
+export type DatabaseBackup = {
+  ok: boolean;
+  created: boolean;
+  path: string;
+  filename: string;
+  size_bytes: number;
+  created_at: string;
+  reason: string;
+  message: string;
 };
 
 export type LlmSettings = {

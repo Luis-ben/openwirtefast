@@ -26,7 +26,12 @@ class Settings(BaseSettings):
     trend_dynamic_enabled: bool = True
     trend_request_timeout_seconds: int = 30
     trend_archive_raw: bool = True
-    trend_poll_interval_minutes: int = 0
+    trend_poll_interval_minutes: int = 360
+    trend_poll_sources: str = "qidian_newsign,qidian_yuepiao,fanqie,zongheng,jinjiang,qimao"
+    trend_freshness_minutes: int = 300
+    backup_on_startup: bool = True
+    backup_interval_hours: int = 6
+    backup_retention_count: int = 16
     job_poll_interval_seconds: float = 1.5
     job_stale_after_minutes: int = 15
     writer_context_token_budget: int = 18000

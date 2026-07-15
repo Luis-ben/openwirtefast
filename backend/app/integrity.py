@@ -4,11 +4,11 @@ from typing import Any, Dict, List, Optional
 
 from sqlmodel import Session, select
 
-from .models import SourceBook, now_utc
+from .models import AnalysisRun, BookAnalysisReport, ChapterAnalysis, SourceBook, now_utc
 from .utils import json_dumps
 
 
-ANALYSIS_VERSION = "layered-v3"
+ANALYSIS_VERSION = "layered-v4"
 PARSER_VERSION = "book-parser-v2"
 
 
@@ -30,7 +30,7 @@ def find_canonical_book(session: Session, content_sha256: str) -> Optional[Sourc
     ).all()
     if not books:
         return None
-    return next((book for book in books if book.duplicate_of_id is None), books[0])
+    return max(books, key=lambda book: _canonical_score(session, book))
 
 
 def duplicate_groups(session: Session) -> List[Dict[str, Any]]:
@@ -42,7 +42,7 @@ def duplicate_groups(session: Session) -> List[Dict[str, Any]]:
     for digest, members in grouped.items():
         if len(members) < 2:
             continue
-        canonical = next((item for item in members if item.duplicate_of_id is None), members[0])
+        canonical = max(members, key=lambda item: _canonical_score(session, item))
         groups.append(
             {
                 "content_sha256": digest,
@@ -63,6 +63,37 @@ def duplicate_groups(session: Session) -> List[Dict[str, Any]]:
     return groups
 
 
+def _canonical_score(session: Session, book: SourceBook) -> tuple:
+    active = session.get(AnalysisRun, book.active_analysis_run_id) if book.active_analysis_run_id else None
+    if not active:
+        active = session.exec(
+            select(AnalysisRun)
+            .where(AnalysisRun.book_id == book.id)
+            .order_by(AnalysisRun.completed_at.desc(), AnalysisRun.updated_at.desc())
+        ).first()
+    source_score = {"api": 5, "partial": 3, "local_fallback": 2, "demo": 1}.get(
+        active.result_source if active else "",
+        0,
+    )
+    chapter_count = len(
+        session.exec(select(ChapterAnalysis).where(ChapterAnalysis.book_id == book.id)).all()
+    )
+    report_count = len(
+        session.exec(select(BookAnalysisReport).where(BookAnalysisReport.book_id == book.id)).all()
+    )
+    return (
+        int(bool(active and active.status == "completed")),
+        source_score,
+        int(book.analysis_mode == "deep_layered"),
+        report_count,
+        chapter_count,
+        int(book.status == "analyzed"),
+        int(book.word_count or 0),
+        book.analyzed_at.isoformat() if book.analyzed_at else "",
+        -int(book.id or 0),
+    )
+
+
 def mark_analysis_provenance(
     session: Session,
     book_id: int,
@@ -76,7 +107,11 @@ def mark_analysis_provenance(
     degraded_stages = result.get("degraded_stages", []) if isinstance(result, dict) else []
     degraded_stages = degraded_stages if isinstance(degraded_stages, list) else [str(degraded_stages)]
     provider_mode = str(llm_status.get("mode") or "unknown")
-    effective_mode = "api_partial" if provider_mode == "api" and degraded_stages else provider_mode
+    result_source = str(result.get("result_source") or "") if isinstance(result, dict) else ""
+    if provider_mode == "api" and (result_source == "partial" or (not result_source and degraded_stages)):
+        effective_mode = "api_partial"
+    else:
+        effective_mode = result_source or provider_mode
     book.analysis_version = ANALYSIS_VERSION
     book.analysis_mode = str((strategy or {}).get("mode") or "")
     book.llm_mode = effective_mode

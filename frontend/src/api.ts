@@ -1,4 +1,4 @@
-import type { Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, TrendItem, TrendOverview, TrendSnapshot } from "./types";
+import type { AnalysisRun, Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendItem, TrendOverview, TrendSnapshot } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -22,6 +22,9 @@ async function requestOptional<T>(url: string, init?: RequestInit): Promise<T | 
 export const api = {
   llmStatus: () => request<LlmStatus>("/api/llm/status"),
   integrations: () => request<IntegrationStatus>("/api/system/integrations"),
+  systemMetrics: () => request<SystemMetrics>("/api/system/metrics"),
+  backups: () => request<{ backups: DatabaseBackup[] }>("/api/system/backups"),
+  createBackup: () => request<DatabaseBackup>("/api/system/backups", { method: "POST" }),
   llmTest: () => request<LlmStatus>("/api/llm/test", { method: "POST" }),
   llmSettings: () => request<LlmSettings>("/api/llm/settings"),
   saveLlmSettings: (payload: LlmSettingsUpdate) =>
@@ -42,7 +45,12 @@ export const api = {
       facts: Array<Record<string, unknown>>;
       clues: Array<Record<string, unknown>>;
       style_profiles: StyleProfile[];
+      analysis_runs: AnalysisRun[];
     }>(`/api/books/${id}`),
+  bookAnalysisRuns: (id: number) => request<AnalysisRun[]>(`/api/books/${id}/analysis-runs`),
+  bookAnalysisRun: (id: number, runId: string) => request<AnalysisRun>(`/api/books/${id}/analysis-runs/${runId}`),
+  activateBookAnalysisRun: (id: number, runId: string) =>
+    request<AnalysisRun>(`/api/books/${id}/analysis-runs/${runId}/activate`, { method: "POST" }),
   uploadBook: (file: File) => {
     const form = new FormData();
     form.append("file", file);
@@ -108,6 +116,7 @@ export const api = {
     trend_snapshot_id?: number | null;
     style_reference_book_id?: number | null;
     target_words?: number;
+    target_chapters?: number;
     chapter_count?: number;
   }) =>
     request<MaterialPolishResult>("/api/projects/material-polish", {
@@ -122,6 +131,7 @@ export const api = {
     style_reference_book_id?: number | null;
     preset_id?: string;
     target_words?: number;
+    target_chapters?: number;
   }) =>
     request<Project>("/api/projects/from-material", {
       method: "POST",
@@ -129,17 +139,12 @@ export const api = {
       body: JSON.stringify(payload)
     }),
   projects: () => request<Project[]>("/api/projects"),
-  project: (id: number) =>
-    request<{
-      project: Project;
-      plans: ChapterPlan[];
-      drafts: Draft[];
-      reports: QualityReport[];
-      arcs: PlotArc[];
-      scenes: SceneCard[];
-      characters: Array<Record<string, unknown>>;
-      relations: Array<Record<string, unknown>>;
-    }>(`/api/projects/${id}`),
+  project: (id: number, chapterLimit = 80, beforeChapter?: number | null) =>
+    request<ProjectDetail>(
+      `/api/projects/${id}?chapter_limit=${chapterLimit}${beforeChapter ? `&before_chapter=${beforeChapter}` : ""}`
+    ),
+  projectChapter: (id: number, chapterNo: number) =>
+    requestOptional<ProjectChapterDetail>(`/api/projects/${id}/chapters/${chapterNo}`),
   bible: (id: number, trendSnapshotId?: number, extra = "") =>
     request<Project>(`/api/projects/${id}/bible`, {
       method: "POST",
@@ -203,6 +208,7 @@ export const api = {
     style_reference_book_id?: number | null;
     preset_id?: string;
     target_words?: number;
+    target_chapters?: number;
     start_chapter?: number;
     count?: number;
     user_direction?: string;

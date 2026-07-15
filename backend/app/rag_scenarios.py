@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 from sqlmodel import Session, select
 
 from backend.app.llm import LLMClient
-from backend.app.models import Character, Fact, Clue
+from backend.app.models import Character, Fact, Clue, SourceBook
 from backend.app.rag import MemoryIndex
 
 
@@ -33,6 +33,8 @@ async def query_book_knowledge(
         llm = LLMClient()
 
     memory = MemoryIndex(llm)
+    book = session.get(SourceBook, book_id)
+    active_run_id = book.active_analysis_run_id if book else None
 
     # 1. 向量检索相关chunk
     relevant_chunks = await memory.search(
@@ -44,29 +46,29 @@ async def query_book_knowledge(
 
     # 2. 从关系数据库补充结构化数据
     if "人物" in user_question or "角色" in user_question or "主角" in user_question:
-        characters = session.exec(
-            select(Character).where(Character.book_id == book_id)
-        ).all()
+        character_query = select(Character).where(Character.book_id == book_id)
+        if active_run_id:
+            character_query = character_query.where(Character.analysis_run_id == active_run_id)
+        characters = session.exec(character_query).all()
     else:
         characters = []
 
     if "能力" in user_question or "设定" in user_question:
-        facts = session.exec(
-            select(Fact).where(
-                Fact.book_id == book_id,
-                Fact.fact_type.in_(["能力", "设定", "道具/术法"])
-            )
-        ).all()
+        fact_query = select(Fact).where(
+            Fact.book_id == book_id,
+            Fact.fact_type.in_(["能力", "设定", "道具/术法"])
+        )
+        if active_run_id:
+            fact_query = fact_query.where(Fact.analysis_run_id == active_run_id)
+        facts = session.exec(fact_query).all()
     else:
         facts = []
 
     if "伏笔" in user_question or "悬念" in user_question:
-        clues = session.exec(
-            select(Clue).where(
-                Clue.book_id == book_id,
-                Clue.status == "open"
-            )
-        ).all()
+        clue_query = select(Clue).where(Clue.book_id == book_id, Clue.status == "open")
+        if active_run_id:
+            clue_query = clue_query.where(Clue.analysis_run_id == active_run_id)
+        clues = session.exec(clue_query).all()
     else:
         clues = []
 

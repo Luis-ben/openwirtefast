@@ -7,7 +7,7 @@ from typing import Dict
 from sqlalchemy import Engine, inspect, text
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 _COLUMN_MIGRATIONS: Dict[str, Dict[str, str]] = {
@@ -18,31 +18,44 @@ _COLUMN_MIGRATIONS: Dict[str, Dict[str, str]] = {
         "analysis_version": "TEXT NOT NULL DEFAULT ''",
         "analysis_mode": "TEXT NOT NULL DEFAULT ''",
         "llm_mode": "TEXT NOT NULL DEFAULT ''",
+        "active_analysis_run_id": "TEXT",
         "analyzed_at": "DATETIME",
     },
+    "styleprofile": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "chapteranalysis": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "storyunitanalysis": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "volumeanalysis": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "bookanalysisreport": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "characterledger": {"run_id": "TEXT NOT NULL DEFAULT ''"},
+    "clueledger": {"run_id": "TEXT NOT NULL DEFAULT ''"},
     "chunk": {
+        "analysis_run_id": "TEXT NOT NULL DEFAULT ''",
         "content_sha256": "TEXT NOT NULL DEFAULT ''",
         "embedding_backend": "TEXT NOT NULL DEFAULT ''",
     },
     "character": {
+        "analysis_run_id": "TEXT NOT NULL DEFAULT ''",
         "canonical_name": "TEXT NOT NULL DEFAULT ''",
         "aliases_json": "TEXT NOT NULL DEFAULT '[]'",
         "confidence": "REAL NOT NULL DEFAULT 0",
         "evidence_json": "TEXT NOT NULL DEFAULT '[]'",
     },
     "relation": {
+        "analysis_run_id": "TEXT NOT NULL DEFAULT ''",
         "confidence": "REAL NOT NULL DEFAULT 0",
         "chapter_start": "INTEGER",
         "chapter_end": "INTEGER",
         "provenance_json": "TEXT NOT NULL DEFAULT '{}'",
     },
     "fact": {
+        "analysis_run_id": "TEXT NOT NULL DEFAULT ''",
         "confidence": "REAL NOT NULL DEFAULT 0",
         "valid_from_chapter": "INTEGER",
         "valid_to_chapter": "INTEGER",
         "provenance_json": "TEXT NOT NULL DEFAULT '{}'",
     },
     "clue": {
+        "analysis_run_id": "TEXT NOT NULL DEFAULT ''",
         "confidence": "REAL NOT NULL DEFAULT 0",
         "evidence_json": "TEXT NOT NULL DEFAULT '[]'",
         "provenance_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -56,6 +69,31 @@ _COLUMN_MIGRATIONS: Dict[str, Dict[str, str]] = {
         "parser_version": "TEXT NOT NULL DEFAULT ''",
         "provenance_json": "TEXT NOT NULL DEFAULT '{}'",
     },
+    "writingproject": {
+        "target_chapters": "INTEGER NOT NULL DEFAULT 0",
+        "planning_json": "TEXT NOT NULL DEFAULT '{}'",
+        "plan_version": "INTEGER NOT NULL DEFAULT 0",
+    },
+    "plotarc": {
+        "summary": "TEXT NOT NULL DEFAULT ''",
+        "promise": "TEXT NOT NULL DEFAULT ''",
+        "escalation": "TEXT NOT NULL DEFAULT ''",
+        "emotional_turn": "TEXT NOT NULL DEFAULT ''",
+        "parent_title": "TEXT NOT NULL DEFAULT ''",
+        "raw_json": "TEXT NOT NULL DEFAULT '{}'",
+        "plan_version": "INTEGER NOT NULL DEFAULT 1",
+    },
+    "scenecard": {
+        "outcome": "TEXT NOT NULL DEFAULT ''",
+        "entry_state_json": "TEXT NOT NULL DEFAULT '{}'",
+        "exit_state_json": "TEXT NOT NULL DEFAULT '{}'",
+    },
+    "chapterplan": {
+        "entry_state_json": "TEXT NOT NULL DEFAULT '{}'",
+        "exit_state_json": "TEXT NOT NULL DEFAULT '{}'",
+        "quality_json": "TEXT NOT NULL DEFAULT '{}'",
+    },
+    "draft": {"generation_json": "TEXT NOT NULL DEFAULT '{}'"},
     "job": {
         "payload_json": "TEXT NOT NULL DEFAULT '{}'",
         "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -94,6 +132,26 @@ def run_compat_migrations(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_sourcebook_content_sha256 ON sourcebook(content_sha256)"))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_sourcebook_duplicate_of_id ON sourcebook(duplicate_of_id)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_sourcebook_active_analysis_run_id ON sourcebook(active_analysis_run_id)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_analysisrun_book_id ON analysisrun(book_id)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_analysisrun_config_hash ON analysisrun(config_hash)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_analysisrun_status ON analysisrun(status)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_analysisrun_is_active ON analysisrun(is_active)"))
+        for table_name in (
+            "styleprofile",
+            "chapteranalysis",
+            "storyunitanalysis",
+            "volumeanalysis",
+            "bookanalysisreport",
+            "characterledger",
+            "clueledger",
+        ):
+            connection.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table_name}_run_id ON {table_name}(run_id)"))
+        for table_name in ("character", "relation", "fact", "clue"):
+            connection.execute(
+                text(f"CREATE INDEX IF NOT EXISTS ix_{table_name}_analysis_run_id ON {table_name}(analysis_run_id)")
+            )
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_chunk_analysis_run_id ON chunk(analysis_run_id)"))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_trendsnapshot_platform ON trendsnapshot(platform)"))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_trendsnapshot_data_kind ON trendsnapshot(data_kind)"))
         connection.execute(
@@ -107,8 +165,11 @@ def run_compat_migrations(engine: Engine) -> None:
             )
         )
 
+    backfill_analysis_runs(engine)
     backfill_book_hashes(engine)
     backfill_trend_metadata(engine)
+    backfill_writing_plans(engine)
+    backfill_writing_statuses(engine)
     ensure_chunk_fts(engine)
 
 
@@ -139,19 +200,156 @@ def backfill_book_hashes(engine: Engine) -> None:
 
         hashed = connection.execute(
             text(
-                "SELECT id, content_sha256 FROM sourcebook "
+                "SELECT id, content_sha256, status, analysis_mode, llm_mode, word_count, analyzed_at "
+                "FROM sourcebook "
                 "WHERE content_sha256 <> '' ORDER BY content_sha256, id"
             )
         ).mappings().all()
-        canonical_by_hash: Dict[str, int] = {}
+        grouped: Dict[str, list] = {}
         for row in hashed:
-            digest = str(row["content_sha256"])
-            canonical_id = canonical_by_hash.setdefault(digest, int(row["id"]))
-            duplicate_of_id = None if canonical_id == row["id"] else canonical_id
-            connection.execute(
-                text("UPDATE sourcebook SET duplicate_of_id = :duplicate_of_id WHERE id = :book_id"),
-                {"duplicate_of_id": duplicate_of_id, "book_id": row["id"]},
+            grouped.setdefault(str(row["content_sha256"]), []).append(row)
+        for members in grouped.values():
+            canonical = max(members, key=lambda row: _canonical_book_score(connection, row))
+            canonical_id = int(canonical["id"])
+            for row in members:
+                duplicate_of_id = None if int(row["id"]) == canonical_id else canonical_id
+                connection.execute(
+                    text("UPDATE sourcebook SET duplicate_of_id = :duplicate_of_id WHERE id = :book_id"),
+                    {"duplicate_of_id": duplicate_of_id, "book_id": row["id"]},
+                )
+
+
+def backfill_analysis_runs(engine: Engine) -> None:
+    """Wrap legacy successful analyses in immutable run records."""
+    inspector = inspect(engine)
+    if "analysisrun" not in inspector.get_table_names():
+        return
+    with engine.begin() as connection:
+        books = connection.execute(
+            text(
+                "SELECT id, summary, style_profile_json, analysis_mode, llm_mode, "
+                "analysis_version, analyzed_at, created_at, active_analysis_run_id "
+                "FROM sourcebook WHERE status = 'analyzed'"
             )
+        ).mappings().all()
+        for book in books:
+            run_id = str(book["active_analysis_run_id"] or f"legacy-book-{book['id']}")
+            llm_mode = str(book["llm_mode"] or "legacy_unknown")
+            if llm_mode.startswith("api"):
+                result_source = "partial" if "partial" in llm_mode else "api"
+            elif llm_mode == "demo":
+                result_source = "demo"
+            else:
+                result_source = "local_fallback"
+            result_json = json.dumps(
+                {
+                    "book_id": book["id"],
+                    "summary": book["summary"] or "",
+                    "style_profile": _json_value(book["style_profile_json"], {}),
+                    "legacy": True,
+                },
+                ensure_ascii=False,
+            )
+            connection.execute(
+                text(
+                    "INSERT OR IGNORE INTO analysisrun "
+                    "(id, book_id, config_hash, mode, depth, model, provider_mode, status, stage, progress, "
+                    "result_source, is_active, checkpoint_json, quality_json, result_json, error, "
+                    "started_at, completed_at, created_at, updated_at) "
+                    "VALUES (:id, :book_id, :config_hash, :mode, 'standard', '', :provider_mode, "
+                    "'completed', 'completed', 100, :result_source, 1, '{}', '{}', :result_json, '', "
+                    "COALESCE(:analyzed_at, :created_at), :analyzed_at, :created_at, "
+                    "COALESCE(:analyzed_at, :created_at))"
+                ),
+                {
+                    "id": run_id,
+                    "book_id": book["id"],
+                    "config_hash": f"legacy:{book['analysis_version'] or 'unknown'}",
+                    "mode": book["analysis_mode"] or "legacy",
+                    "provider_mode": llm_mode,
+                    "result_source": result_source,
+                    "result_json": result_json,
+                    "analyzed_at": book["analyzed_at"],
+                    "created_at": book["created_at"],
+                },
+            )
+            connection.execute(
+                text("UPDATE sourcebook SET active_analysis_run_id = :run_id WHERE id = :book_id"),
+                {"run_id": run_id, "book_id": book["id"]},
+            )
+            for table_name in (
+                "styleprofile",
+                "chapteranalysis",
+                "storyunitanalysis",
+                "volumeanalysis",
+                "bookanalysisreport",
+                "characterledger",
+                "clueledger",
+            ):
+                connection.execute(
+                    text(f"UPDATE {table_name} SET run_id = :run_id WHERE book_id = :book_id AND run_id = ''"),
+                    {"run_id": run_id, "book_id": book["id"]},
+                )
+            for table_name in ("character", "relation", "fact", "clue"):
+                connection.execute(
+                    text(
+                        f"UPDATE {table_name} SET analysis_run_id = :run_id "
+                        "WHERE book_id = :book_id AND analysis_run_id = ''"
+                    ),
+                    {"run_id": run_id, "book_id": book["id"]},
+                )
+            connection.execute(
+                text(
+                    "UPDATE chunk SET analysis_run_id = :run_id "
+                    "WHERE book_id = :book_id AND analysis_run_id = ''"
+                ),
+                {"run_id": run_id, "book_id": book["id"]},
+            )
+
+
+def _canonical_book_score(connection, row) -> tuple:
+    book_id = int(row["id"])
+    run = connection.execute(
+        text(
+            "SELECT result_source, status, progress FROM analysisrun "
+            "WHERE book_id = :book_id ORDER BY is_active DESC, completed_at DESC LIMIT 1"
+        ),
+        {"book_id": book_id},
+    ).mappings().first()
+    chapter_count = int(
+        connection.execute(
+            text("SELECT COUNT(*) FROM chapteranalysis WHERE book_id = :book_id"),
+            {"book_id": book_id},
+        ).scalar_one()
+    )
+    report_count = int(
+        connection.execute(
+            text("SELECT COUNT(*) FROM bookanalysisreport WHERE book_id = :book_id"),
+            {"book_id": book_id},
+        ).scalar_one()
+    )
+    source_score = {"api": 5, "partial": 3, "local_fallback": 2, "demo": 1}.get(
+        str((run or {}).get("result_source") or ""),
+        0,
+    )
+    return (
+        int(bool(run and run.get("status") == "completed")),
+        source_score,
+        int(str(row["analysis_mode"] or "") == "deep_layered"),
+        report_count,
+        chapter_count,
+        int(row["status"] == "analyzed"),
+        int(row["word_count"] or 0),
+        str(row["analyzed_at"] or ""),
+        -book_id,
+    )
+
+
+def _json_value(value, default):
+    try:
+        return json.loads(value or "")
+    except (TypeError, json.JSONDecodeError):
+        return default
 
 
 def backfill_trend_metadata(engine: Engine) -> None:
@@ -188,6 +386,72 @@ def backfill_trend_metadata(engine: Engine) -> None:
                     "item_count": row["item_count"] or len(items),
                     "snapshot_id": row["id"],
                 },
+            )
+
+
+def backfill_writing_plans(engine: Engine) -> None:
+    """Recover chapter targets for projects created before target_chapters existed."""
+    with engine.begin() as connection:
+        jobs = connection.execute(
+            text(
+                "SELECT payload_json FROM job WHERE job_type = 'novel_marathon' "
+                "ORDER BY created_at DESC"
+            )
+        ).scalars().all()
+        job_targets: Dict[int, int] = {}
+        for payload_json in jobs:
+            payload = _json_value(payload_json, {})
+            if not isinstance(payload, dict):
+                continue
+            project_id = int(payload.get("project_id") or 0)
+            if not project_id or project_id in job_targets:
+                continue
+            target = int(payload.get("target_chapters") or payload.get("minimum_chapter") or 0)
+            if target > 0:
+                job_targets[project_id] = target
+
+        projects = connection.execute(
+            text(
+                "SELECT id, target_words, target_chapters, planning_json "
+                "FROM writingproject WHERE target_chapters = 0"
+            )
+        ).mappings().all()
+        for project in projects:
+            project_id = int(project["id"])
+            target = job_targets.get(project_id) or max(1, round(int(project["target_words"] or 300000) / 2500))
+            planning = _json_value(project["planning_json"], {})
+            if not isinstance(planning, dict):
+                planning = {}
+            planning.setdefault("target_chapters", target)
+            planning.setdefault("result_source", "legacy_backfill")
+            connection.execute(
+                text(
+                    "UPDATE writingproject SET target_chapters = :target, planning_json = :planning "
+                    "WHERE id = :project_id AND target_chapters = 0"
+                ),
+                {
+                    "target": target,
+                    "planning": json.dumps(planning, ensure_ascii=False),
+                    "project_id": project_id,
+                },
+            )
+
+
+def backfill_writing_statuses(engine: Engine) -> None:
+    """Align legacy plan and scene states with existing drafts and quality reports."""
+    status_sql = (
+        "CASE WHEN COALESCE((SELECT qr.score FROM qualityreport qr "
+        "WHERE qr.project_id = {table}.project_id AND qr.chapter_no = {table}.chapter_no "
+        "ORDER BY qr.id DESC LIMIT 1), 100) >= 70 THEN 'written' ELSE 'needs_revision' END"
+    )
+    with engine.begin() as connection:
+        for table_name in ("chapterplan", "scenecard"):
+            connection.execute(
+                text(
+                    f"UPDATE {table_name} SET status = {status_sql.format(table=table_name)} "
+                    f"WHERE status = 'planned' AND EXISTS (SELECT 1 FROM draft d "
+                    f"WHERE d.project_id = {table_name}.project_id AND d.chapter_no = {table_name}.chapter_no)"
+                )
             )
 
 

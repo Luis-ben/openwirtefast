@@ -1,7 +1,7 @@
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
-from backend.app.models import Character, ChapterPlan, Clue, Draft, Fact, Relation, WritingProject
+from backend.app.models import Character, ChapterPlan, Clue, Draft, Fact, Relation, SourceBook, WritingProject
 from backend.app.rag import MemoryIndex, search_project_memory
 from backend.app.writer import chapter_context_package
 
@@ -87,3 +87,53 @@ async def test_memory_index_does_not_accept_book_and_project_scope_together():
     with Session(engine) as session:
         with pytest.raises(ValueError, match="either book_id or project_id"):
             await MemoryIndex().search(session, "冲突作用域", book_id=1, project_id=2)
+
+
+@pytest.mark.asyncio
+async def test_book_semantic_search_is_scoped_to_active_analysis_run(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+
+    class FakeCollection:
+        where = None
+
+        def query(self, **kwargs):
+            self.where = kwargs.get("where")
+            return {
+                "documents": [["当前版本证据"]],
+                "metadatas": [[{"book_id": 1, "analysis_run_id": "run-current", "chunk_id": 9}]],
+                "distances": [[0.1]],
+            }
+
+    class FakeChroma:
+        collection = FakeCollection()
+
+        def get_or_create_collection(self, _name):
+            return self.collection
+
+    class FakeLLM:
+        embedding_collection_name = "test"
+
+        async def embed(self, _texts):
+            return [[0.1, 0.2]]
+
+    monkeypatch.setattr("backend.app.rag.search_chunks_fts", lambda *_args, **_kwargs: [])
+    with Session(engine) as session:
+        book = SourceBook(
+            title="版本检索",
+            filename="version.txt",
+            file_path="version.txt",
+            active_analysis_run_id="run-current",
+        )
+        session.add(book)
+        session.commit()
+        session.refresh(book)
+        memory = MemoryIndex()
+        memory.llm = FakeLLM()
+        memory.chroma = FakeChroma()
+        results = await memory.search(session, "证据", book_id=book.id, limit=3)
+
+    assert results[0]["content"] == "当前版本证据"
+    assert memory.chroma.collection.where == {
+        "$and": [{"book_id": book.id}, {"analysis_run_id": "run-current"}]
+    }

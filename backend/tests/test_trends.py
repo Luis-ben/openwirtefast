@@ -1,5 +1,7 @@
+import pytest
+
 from backend.app.trend_adapters import parse_with_adapter
-from backend.app.trends import analyze_trend_items, compare_trend_snapshots, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items
+from backend.app.trends import analyze_trend_items, compare_trend_snapshots, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items, validate_trend_url
 
 
 def test_parse_csv_items():
@@ -18,6 +20,17 @@ def test_analyze_trend_items():
     assert "source_quality" in analysis
     assert "signal_cards" in analysis
     assert "opportunity_gaps" in analysis
+
+
+def test_trend_url_validation_blocks_ssrf_and_cross_platform_hosts():
+    assert validate_trend_url("qidian_rank", "https://www.qidian.com/rank/yuepiao")
+    assert validate_trend_url("qidian_rank", "https://qidian.com/rank/")
+    with pytest.raises(ValueError, match="只允许访问"):
+        validate_trend_url("qidian_rank", "http://127.0.0.1:8010/api/health")
+    with pytest.raises(ValueError, match="只允许访问"):
+        validate_trend_url("qidian_rank", "https://example.com/rank")
+    with pytest.raises(ValueError, match="不支持"):
+        validate_trend_url("unknown", "https://example.com/rank")
 
 
 def test_parse_qidian_rank_sample():

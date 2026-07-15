@@ -1,4 +1,5 @@
 import httpx
+import re
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import pytest
@@ -16,6 +17,8 @@ from backend.app.writer import (
     delete_chapter,
     delete_project,
     export_project_markdown,
+    ensure_story_window,
+    generate_story_architecture,
     chapter_context_package,
     continuity_audit,
     persist_plot_arcs,
@@ -627,10 +630,146 @@ async def test_plan_project_from_material_demo_mode(monkeypatch):
     assert project.title
     assert project.status == "outlined"
     assert project.target_words == 500000
+    assert project.target_chapters == 200
+    assert safe_json_loads(project.planning_json, {})["target_chapters"] == 200
     assert project.bible
     assert project.protagonist == "林澈"
     assert any(character.name == "林澈" and character.role == "主角" for character in characters)
     assert structure["arcs"]
+
+
+@pytest.mark.asyncio
+async def test_story_architecture_covers_650_chapters_in_bounded_batches():
+    class FakeLLM:
+        calls = 0
+
+        async def chat_json(self, _system, prompt, **_kwargs):
+            self.calls += 1
+            indexes = [int(value) for value in re.findall(r'"volume_index":\s*(\d+)', prompt.split("本批范围：", 1)[-1])]
+            return {
+                "volumes": [
+                    {
+                        "volume_index": index,
+                        "title": f"卷{index}",
+                        "chapter_start": 999,
+                        "chapter_end": 1000,
+                        "goal": f"目标{index}",
+                        "conflict": f"冲突{index}",
+                        "payoff": f"兑现{index}",
+                        "major_stories": [
+                            {"title": f"卷{index}故事{story}", "goal": "推进", "conflict": "受阻", "payoff": "完成"}
+                            for story in range(1, 4)
+                        ],
+                    }
+                    for index in indexes
+                ]
+            }
+
+    llm = FakeLLM()
+    project = WritingProject(
+        id=1,
+        title="长篇边界",
+        protagonist="陆烬",
+        target_words=2_000_000,
+        target_chapters=650,
+    )
+    arcs = await generate_story_architecture(
+        llm,
+        project,
+        seed={"bible": "圣经", "outline": "大纲"},
+        target_chapters=650,
+        style="",
+        trend="",
+        preset="",
+    )
+
+    volumes = [item for item in arcs if item["arc_type"] == "volume"]
+    majors = [item for item in arcs if item["arc_type"] == "major"]
+    assert llm.calls == 5
+    assert len(volumes) == 13
+    assert len(majors) == 39
+    assert volumes[0]["chapter_start"] == 1
+    assert volumes[-1]["chapter_end"] == 650
+    assert all(item["generation_source"] == "api" for item in arcs)
+    for volume in volumes:
+        children = [item for item in majors if item["parent_title"] == volume["title"]]
+        covered = [chapter for item in children for chapter in range(item["chapter_start"], item["chapter_end"] + 1)]
+        assert covered == list(range(volume["chapter_start"], volume["chapter_end"] + 1))
+
+
+@pytest.mark.asyncio
+async def test_story_window_is_contiguous_and_not_generated_twice():
+    class FakeLLM:
+        calls = 0
+
+        async def chat_json(self, *_args, **_kwargs):
+            self.calls += 1
+            return {
+                "small_stories": [
+                    {"title": f"小故事{index}", "goal": "目标", "conflict": "冲突", "turn": "转折", "payoff": "兑现"}
+                    for index in range(1, 6)
+                ]
+            }
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    llm = FakeLLM()
+    with Session(engine) as session:
+        project = WritingProject(title="窗口测试", target_chapters=120, plan_version=2)
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(
+            PlotArc(
+                project_id=project.id,
+                arc_type="major",
+                title="第一大故事",
+                chapter_start=1,
+                chapter_end=50,
+                order_index=1,
+            )
+        )
+        session.commit()
+
+        await ensure_story_window(session, llm, project, 17)
+        await ensure_story_window(session, llm, project, 17)
+        stories = session.exec(
+            select(PlotArc)
+            .where(PlotArc.project_id == project.id, PlotArc.arc_type == "small")
+            .order_by(PlotArc.chapter_start)
+        ).all()
+
+    covered = [chapter for item in stories for chapter in range(item.chapter_start, item.chapter_end + 1)]
+    assert llm.calls == 1
+    assert covered == list(range(1, 25))
+    assert all(item.parent_title == "第一大故事" for item in stories)
+
+
+def test_low_quality_draft_marks_plan_and_scenes_for_revision():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="质量门禁")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(ChapterPlan(project_id=project.id, chapter_no=1, title="第一章"))
+        session.add(SceneCard(project_id=project.id, chapter_no=1, scene_index=1, title="开场"))
+        session.commit()
+
+        draft = _persist_complete_draft(
+            session,
+            draft=Draft(project_id=project.id, chapter_no=1, title="第一章", content="正文", word_count=2),
+            extraction_data={"facts": []},
+            quality_data={"score": 62, "issues": ["冲突不足"]},
+            replace_chapter=False,
+        )
+        plan = session.exec(select(ChapterPlan).where(ChapterPlan.project_id == project.id)).one()
+        scene = session.exec(select(SceneCard).where(SceneCard.project_id == project.id)).one()
+
+    assert draft.id is not None
+    assert plan.status == "needs_revision"
+    assert scene.status == "needs_revision"
 
 
 @pytest.mark.asyncio

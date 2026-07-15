@@ -2,6 +2,7 @@
 .venv/
 .claude/
 .playwright-cli/
+.playwright-results/
 __pycache__/
 .pytest_cache/
 .pytest-runtime/

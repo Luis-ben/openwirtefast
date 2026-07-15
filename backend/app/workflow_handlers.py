@@ -1,14 +1,16 @@
 from typing import Any, Dict, List, Tuple
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
-from .analyzer import analyze_book, finalize_layered_from_checkpoint
+from .analysis_runs import fail_analysis_run
+from .analyzer import analyze_book, prepare_book_analysis_run
 from .config import get_settings
 from .database import session_scope
 from .integrity import mark_analysis_provenance
 from .jobs import ensure_job_active, get_job_checkpoint, register_job_handler, update_job
 from .llm import LLMClient
-from .models import Draft, WritingProject, now_utc
+from .models import AnalysisRun, Draft, WritingProject, now_utc
 from .writer import auto_write_pipeline, continue_writing, continuity_audit, export_project_markdown
 
 
@@ -33,21 +35,32 @@ async def _run_book_analysis(job_id: str, payload: Dict[str, Any]) -> Dict[str, 
         )
 
     checkpoint = get_job_checkpoint(job_id)
-    result = None
-    if int(checkpoint.get("progress", 0) or 0) >= 78 and payload.get("mode") in {None, "auto", "layered"}:
-        result = await finalize_layered_from_checkpoint(
-            book_id,
-            progress,
-            mode=payload.get("mode"),
-            depth=payload.get("depth"),
-        )
-    if result is None:
+    run_id = str(checkpoint.get("analysis_run_id") or "") or None
+    run_id = prepare_book_analysis_run(
+        book_id,
+        mode=payload.get("mode"),
+        depth=payload.get("depth"),
+        run_id=run_id,
+    )
+    update_job(
+        job_id,
+        checkpoint={"analysis_run_id": run_id},
+        heartbeat=True,
+    )
+    try:
         result = await analyze_book(
             book_id,
             progress,
             mode=payload.get("mode"),
             depth=payload.get("depth"),
+            run_id=run_id,
         )
+    except BaseException as exc:
+        with session_scope() as session:
+            run = session.get(AnalysisRun, run_id)
+            if run:
+                fail_analysis_run(session, run, exc)
+        raise
     with session_scope() as session:
         mark_analysis_provenance(session, book_id, result, LLMClient().status())
     return result
@@ -79,6 +92,7 @@ async def _run_novel_marathon(job_id: str, payload: Dict[str, Any]) -> Dict[str,
     project_id = int(payload["project_id"])
     start_chapter = max(1, int(payload.get("start_chapter") or 1))
     target_words = max(10_000, int(payload.get("target_words") or 2_000_000))
+    requested_target_chapters = max(0, int(payload.get("target_chapters") or 0))
     minimum_chapter = max(start_chapter, int(payload.get("minimum_chapter") or 650))
     max_chapter = max(minimum_chapter, int(payload.get("max_chapter") or minimum_chapter))
     audit_every = max(0, int(payload.get("audit_every_chapters") or 0))
@@ -86,12 +100,15 @@ async def _run_novel_marathon(job_id: str, payload: Dict[str, Any]) -> Dict[str,
     checkpoint = get_job_checkpoint(job_id)
     audit_actions = [str(item) for item in checkpoint.get("audit_actions", []) if str(item).strip()]
     project_guidance = ""
+    target_chapters = requested_target_chapters or minimum_chapter
 
     with session_scope() as session:
         project = session.get(WritingProject, project_id)
         if not project:
             raise ValueError("Project not found.")
         project.target_words = target_words
+        target_chapters = requested_target_chapters or max(project.target_chapters, minimum_chapter)
+        project.target_chapters = target_chapters
         project.status = "writing"
         project.updated_at = now_utc()
         session.add(project)
@@ -109,6 +126,18 @@ async def _run_novel_marathon(job_id: str, payload: Dict[str, Any]) -> Dict[str,
                 "initial_words": total_words,
                 "initial_chapter_count": len(chapter_numbers),
                 "target_words": target_words,
+                "target_chapters": target_chapters,
+                "minimum_chapter": minimum_chapter,
+                "max_chapter": max_chapter,
+            },
+            heartbeat=True,
+        )
+    else:
+        update_job(
+            job_id,
+            checkpoint={
+                "target_words": target_words,
+                "target_chapters": target_chapters,
                 "minimum_chapter": minimum_chapter,
                 "max_chapter": max_chapter,
             },
@@ -275,18 +304,16 @@ def _marathon_snapshot(
     start_chapter: int,
     max_chapter: int,
 ) -> Tuple[int, set[int], int]:
-    drafts = session.exec(
-        select(Draft)
+    latest_ids = (
+        select(func.max(Draft.id))
         .where(Draft.project_id == project_id)
-        .order_by(Draft.chapter_no, Draft.version, Draft.id)
+        .group_by(Draft.chapter_no)
+    )
+    rows = session.exec(
+        select(Draft.chapter_no, Draft.word_count).where(Draft.id.in_(latest_ids))
     ).all()
-    latest: Dict[int, Draft] = {}
-    for draft in drafts:
-        current = latest.get(draft.chapter_no)
-        if current is None or (draft.version, draft.id or 0) >= (current.version, current.id or 0):
-            latest[draft.chapter_no] = draft
-    chapter_numbers = set(latest)
-    total_words = sum(max(0, int(draft.word_count or 0)) for draft in latest.values())
+    chapter_numbers = {int(chapter_no) for chapter_no, _ in rows}
+    total_words = sum(max(0, int(word_count or 0)) for _, word_count in rows)
     next_chapter = max_chapter + 1
     for chapter_no in range(start_chapter, max_chapter + 1):
         if chapter_no not in chapter_numbers:
@@ -412,6 +439,7 @@ async def _run_auto_write(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any
             style_reference_book_id=payload.get("style_reference_book_id"),
             preset_id=str(payload.get("preset_id") or ""),
             target_words=int(payload.get("target_words") or 300000),
+            target_chapters=int(payload.get("target_chapters") or 0),
             start_chapter=int(payload.get("start_chapter") or 1),
             count=int(payload.get("count") or 1),
             user_direction=str(payload.get("user_direction") or ""),

@@ -30,7 +30,7 @@ import {
   Trash2
 } from "lucide-react";
 import { api } from "./api";
-import type { Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, TrendOverview, TrendSnapshot } from "./types";
+import type { AnalysisRun, Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendOverview, TrendSnapshot } from "./types";
 import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart, QualityRadarChart } from "./charts";
 import "./styles.css";
 
@@ -111,6 +111,7 @@ const demoProject: Project = {
   requirements: "每章先给大致剧情走向，再细化场景卡；每5章形成一个小故事闭环，每25章完成一个大故事节点。",
   taboo: "避免无铺垫反转、人物动机漂移、连续大段说明。",
   target_words: 800000,
+  target_chapters: 320,
   style_reference_book_id: demoBook.id,
   bible: "主角林照拥有读取纸张残留情绪的能力，却只能读取被刻意隐藏过的信息。核心主题是记忆、证词与选择。第一卷围绕雾港连环来信展开，第二卷进入旧案证人网络，第三卷揭开主角父亲失踪真相。",
   outline: "1-25章：雾港来信案，建立能力限制和搭档关系。26-60章：码头旧案复燃，主角误判关键证人。61-100章：幕后组织浮出水面，主角发现自己的能力并非唯一。",
@@ -311,16 +312,7 @@ function App() {
   const [bookDetail, setBookDetail] = useState<Record<string, unknown> | null>(null);
   const [bookGraph, setBookGraph] = useState<LogicGraph | null>(null);
   const [trendDetail, setTrendDetail] = useState<TrendSnapshot | null>(null);
-  const [projectDetail, setProjectDetail] = useState<{
-    project: Project;
-    plans: ChapterPlan[];
-    drafts: Draft[];
-    reports: QualityReport[];
-    arcs: PlotArc[];
-    scenes: SceneCard[];
-    characters: Array<Record<string, unknown>>;
-    relations: Array<Record<string, unknown>>;
-  } | null>(null);
+  const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
   const [projectGraph, setProjectGraph] = useState<LogicGraph | null>(null);
   const [market, setMarket] = useState<MarketReference | null>(null);
   const [board, setBoard] = useState<ProjectBoard | null>(null);
@@ -507,6 +499,28 @@ function App() {
     }
   };
 
+  const loadProjectChapter = async (projectId: number, chapterNo: number): Promise<ProjectChapterDetail | null> => {
+    const chapter = await api.projectChapter(projectId, chapterNo);
+    if (!chapter) return null;
+    setProjectDetail((current) => {
+      if (!current || current.project.id !== projectId) return current;
+      const plans = current.plans.filter((item) => item.chapter_no !== chapterNo);
+      const drafts = current.drafts.filter((item) => item.chapter_no !== chapterNo);
+      const reports = current.reports.filter((item) => item.chapter_no !== chapterNo);
+      const scenes = current.scenes.filter((item) => item.chapter_no !== chapterNo);
+      if (chapter.plan) plans.push(chapter.plan);
+      drafts.push(...chapter.drafts);
+      reports.push(...chapter.reports);
+      scenes.push(...chapter.scenes);
+      plans.sort((a, b) => a.chapter_no - b.chapter_no);
+      drafts.sort((a, b) => a.chapter_no - b.chapter_no || a.version - b.version);
+      reports.sort((a, b) => a.chapter_no - b.chapter_no || a.id - b.id);
+      scenes.sort((a, b) => a.chapter_no - b.chapter_no || a.scene_index - b.scene_index);
+      return { ...current, plans, drafts, reports, scenes };
+    });
+    return chapter;
+  };
+
   const selectedProject = projectDetail?.project;
   const activeBook = (bookDetail?.book as Book | undefined) ?? books[0];
   const latestReports = useMemo(() => {
@@ -610,6 +624,7 @@ function App() {
             graph={bookGraph}
             onUpload={(file) => run("上传并切分", () => api.uploadBook(file), (book) => setSelectedBookId(book.id))}
             onAnalyze={(id, mode, depth) => run("启动拆书", () => api.analyzeBook(id, mode, depth), setJob)}
+            onActivateRun={(id, runId) => run("切换分析版本", () => api.activateBookAnalysisRun(id, runId))}
             onSearch={(id, query) => run("检索知识库", () => api.searchBook(id, query))}
             onExport={(id) => window.open(api.bookExportUrl(id), "_blank")}
           />
@@ -646,6 +661,7 @@ function App() {
             board={board}
             characterTasks={characterTasks}
             marathonJob={marathonJob}
+            onLoadChapter={loadProjectChapter}
             onCreate={(payload) => run("创建项目", () => api.createProject(payload), (project) => setSelectedProjectId(project.id))}
             onPolishMaterial={(payload) => run("优化扩展素材", () => api.polishMaterial(payload))}
             onMaterialPlan={(payload) =>
@@ -986,6 +1002,8 @@ function ApiSettingsPanel({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [message, setMessage] = useState("");
+  const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [backups, setBackups] = useState<DatabaseBackup[]>([]);
 
   const loadSettings = async () => {
     const next = await api.llmSettings();
@@ -1010,7 +1028,28 @@ function ApiSettingsPanel({
 
   useEffect(() => {
     loadSettings().catch((error) => setMessage(error instanceof Error ? error.message : String(error)));
+    const loadOperations = () => {
+      api.systemMetrics().then(setMetrics).catch(() => undefined);
+      api.backups().then((result) => setBackups(result.backups)).catch(() => undefined);
+    };
+    loadOperations();
+    const timer = window.setInterval(loadOperations, 3000);
+    return () => window.clearInterval(timer);
   }, []);
+
+  const createBackup = async () => {
+    setSaving(true);
+    try {
+      const result = await api.createBackup();
+      setMessage(result.message || "数据库备份完成。");
+      const next = await api.backups();
+      setBackups(next.backups);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const applyPreset = (preset: typeof providerPresets[number]) => {
     setBaseUrl(preset.baseUrl);
@@ -1099,6 +1138,38 @@ function ApiSettingsPanel({
             <span>请求协议</span>
             <strong>{status?.wire_api || wireApi}</strong>
           </div>
+          <div>
+            <span>模型请求</span>
+            <strong>{metrics?.provider.request_count ?? status?.provider_metrics?.request_count ?? 0}</strong>
+          </div>
+          <div>
+            <span>非2xx响应</span>
+            <strong>{metrics?.provider.failure_count ?? status?.provider_metrics?.failure_count ?? 0}</strong>
+          </div>
+          <div>
+            <span>平均延迟</span>
+            <strong>{Math.round(metrics?.provider.average_latency_ms ?? status?.provider_metrics?.average_latency_ms ?? 0)} ms</strong>
+          </div>
+          <div>
+            <span>最近状态</span>
+            <strong>{metrics?.provider.last_request?.status ?? status?.provider_metrics?.last_request?.status ?? "--"}</strong>
+          </div>
+          <div>
+            <span>趋势后台</span>
+            <strong>{metrics?.maintenance.workers_running ? "运行中" : "未启动"}</strong>
+          </div>
+          <div>
+            <span>最近备份</span>
+            <strong>{backups[0] ? formatBytes(backups[0].size_bytes) : "--"}</strong>
+          </div>
+        </div>
+        <div className="actions operationActions">
+          <button className="secondary" onClick={createBackup} disabled={saving} title="创建数据库在线备份">
+            <Download size={16} /> 立即备份
+          </button>
+          <span className="muted">
+            API {metrics?.api.request_count ?? 0} 次 · 5xx {metrics?.api.server_error_count ?? 0} 次
+          </span>
         </div>
         {integrations && (
           <div className="integrationGrid">
@@ -1236,6 +1307,7 @@ function BooksPanel({
   graph,
   onUpload,
   onAnalyze,
+  onActivateRun,
   onSearch,
   onExport
 }: {
@@ -1246,6 +1318,7 @@ function BooksPanel({
   graph: LogicGraph | null;
   onUpload: (file: File) => void;
   onAnalyze: (id: number, mode: string, depth: string) => void;
+  onActivateRun: (id: number, runId: string) => void;
   onSearch: (id: number, query: string) => Promise<{ results: BookSearchHit[] } | undefined> | void;
   onExport: (id: number) => void;
 }) {
@@ -1256,8 +1329,10 @@ function BooksPanel({
   const facts = (detail?.facts ?? []) as Array<Record<string, unknown>>;
   const clues = (detail?.clues ?? []) as Array<Record<string, unknown>>;
   const styleProfiles = (detail?.style_profiles ?? []) as StyleProfile[];
-  const latestStyle = styleProfiles[styleProfiles.length - 1];
+  const analysisRuns = (detail?.analysis_runs ?? []) as AnalysisRun[];
+  const latestStyle = styleProfiles.find((item) => item.run_id === book?.active_analysis_run_id) ?? styleProfiles[styleProfiles.length - 1];
   const stylePayload = ((latestStyle?.raw && Object.keys(latestStyle.raw).length ? latestStyle.raw : book?.style_profile) ?? {}) as Record<string, unknown>;
+  const analysisSource = book?.analysis_result_source || book?.llm_mode || "";
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<BookSearchHit[]>([]);
   const [analysisMode, setAnalysisMode] = useState("auto");
@@ -1316,13 +1391,13 @@ function BooksPanel({
                 <span>该文件与书籍 #{book.duplicate_of_id} 的 SHA-256 相同，请在原始记录上分析。</span>
               </div>
             )}
-            {book.llm_mode === "demo" && (
+            {analysisSource === "demo" && (
               <div className="sourceNotice sample">
                 <strong>演示分析</strong>
                 <span>这份报告由本地启发式兜底生成，不等同于真实模型精读结果。</span>
               </div>
             )}
-            {book.llm_mode === "api_partial" && (
+            {(analysisSource === "partial" || book.llm_mode === "api_partial") && (
               <div className="sourceNotice imported">
                 <strong>部分 AI 分析</strong>
                 <span>章节与阶段由 API 模型分析；部分超时或高成本汇总步骤使用本地确定性归并，具体阶段已写入数据血缘。</span>
@@ -1335,6 +1410,7 @@ function BooksPanel({
               </div>
             )}
             <Metrics items={[["章节", book.chapter_count], ["字数", book.word_count], ["状态", book.status]]} />
+            <AnalysisRunHistory book={book} runs={analysisRuns} onActivate={(runId) => onActivateRun(book.id, runId)} />
             <TextBlock title="全局总结" text={book.summary || "尚未生成全书总结。"} />
             <BookStyleOverview data={stylePayload} />
             <StageBreakdown data={stylePayload} />
@@ -1394,6 +1470,85 @@ function BooksPanel({
       </div>
     </section>
   );
+}
+
+function AnalysisRunHistory({
+  book,
+  runs,
+  onActivate
+}: {
+  book: Book;
+  runs: AnalysisRun[];
+  onActivate: (runId: string) => void;
+}) {
+  if (!runs.length) return null;
+  return (
+    <section className="analysisRuns">
+      <div className="sectionTitleRow">
+        <h3>分析版本</h3>
+        <span className="muted">{runs.length} 个版本</span>
+      </div>
+      <div className="analysisRunList">
+        {runs.map((run) => {
+          const active = run.id === book.active_analysis_run_id || run.is_active;
+          const completedChapters = Array.isArray(run.checkpoint?.completed_chapters)
+            ? run.checkpoint.completed_chapters.length
+            : Number(run.checkpoint?.completed_chapters ?? 0);
+          return (
+            <article key={run.id} className={`analysisRunRow ${active ? "active" : ""}`}>
+              <div className="analysisRunMain">
+                <div className="analysisRunTitle">
+                  <strong>{analysisModeLabel(run.mode)} · {analysisDepthLabel(run.depth)}</strong>
+                  <span className={`runBadge ${run.status}`}>{analysisStatusLabel(run.status)}</span>
+                  <span className={`runBadge source-${run.result_source}`}>{analysisSourceLabel(run.result_source)}</span>
+                  {active && <span className="runBadge active">当前</span>}
+                </div>
+                <div className="analysisRunMeta">
+                  <span>{run.model || "未记录模型"}</span>
+                  <span>{run.stage || "created"}</span>
+                  {completedChapters > 0 && <span>{completedChapters} 章已检查点</span>}
+                  <span>{formatRunTime(run.completed_at || run.updated_at)}</span>
+                </div>
+                {run.status !== "completed" && (
+                  <div className="runProgress" aria-label={`分析进度 ${run.progress}%`}>
+                    <span style={{ width: `${Math.max(0, Math.min(100, run.progress))}%` }} />
+                  </div>
+                )}
+                {run.error && <p className="runError" title={run.error}>{run.error.split("\n", 1)[0]}</p>}
+              </div>
+              {!active && run.status === "completed" && (
+                <button className="secondary compact" onClick={() => onActivate(run.id)} title="激活此分析版本">
+                  <RotateCcw size={15} /> 切换
+                </button>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function analysisModeLabel(value: string) {
+  return ({ deep_layered: "百万字深拆", long_context: "长上下文", layered: "分层拆书", legacy: "历史分析" } as Record<string, string>)[value] || value;
+}
+
+function analysisDepthLabel(value: string) {
+  return ({ fast: "快速", standard: "标准", deep: "深度" } as Record<string, string>)[value] || value;
+}
+
+function analysisStatusLabel(value: string) {
+  return ({ completed: "完成", running: "运行中", partial: "部分完成", failed: "失败" } as Record<string, string>)[value] || value;
+}
+
+function analysisSourceLabel(value: string) {
+  return ({ api: "真实 API", demo: "演示", local_fallback: "本地归并", partial: "混合结果", failed: "无结果" } as Record<string, string>)[value] || value;
+}
+
+function formatRunTime(value?: string | null) {
+  if (!value) return "时间未记录";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN", { hour12: false });
 }
 
 function DeepAnalysisView({ chapters }: { chapters: Array<Record<string, unknown>> }) {
@@ -2265,6 +2420,7 @@ function StudioPanel({
   board,
   characterTasks,
   marathonJob,
+  onLoadChapter,
   onCreate,
   onPolishMaterial,
   onMaterialPlan,
@@ -2290,21 +2446,13 @@ function StudioPanel({
   projects: Project[];
   selectedProjectId: number | null;
   setSelectedProjectId: (id: number) => void;
-  detail: {
-    project: Project;
-    plans: ChapterPlan[];
-    drafts: Draft[];
-    reports: QualityReport[];
-    arcs: PlotArc[];
-    scenes: SceneCard[];
-    characters: Array<Record<string, unknown>>;
-    relations: Array<Record<string, unknown>>;
-  } | null;
+  detail: ProjectDetail | null;
   graph: LogicGraph | null;
   market: MarketReference | null;
   board: ProjectBoard | null;
   characterTasks: CharacterTaskBoard | null;
   marathonJob: Job | null;
+  onLoadChapter: (projectId: number, chapterNo: number) => Promise<ProjectChapterDetail | null>;
   onCreate: (payload: Partial<Project>) => void;
   onPolishMaterial: (payload: {
     material: string;
@@ -2326,6 +2474,7 @@ function StudioPanel({
     style_reference_book_id?: number | null;
     preset_id?: string;
     target_words?: number;
+    target_chapters?: number;
   }) => void;
   onBible: (projectId: number, trendId: number | null, extra: string, presetId: string) => void;
   onPlan: (projectId: number, chapterNo: number, direction: string) => void;
@@ -2341,6 +2490,7 @@ function StudioPanel({
     style_reference_book_id?: number | null;
     preset_id?: string;
     target_words?: number;
+    target_chapters?: number;
     start_chapter?: number;
     count?: number;
     user_direction?: string;
@@ -2417,6 +2567,7 @@ function StudioPanel({
   ].filter(Boolean).join("\n");
   const marathonCheckpoint = marathonJob?.checkpoint ?? {};
   const marathonActive = Boolean(marathonJob && ["queued", "running"].includes(marathonJob.status));
+  const loadedChapterKey = `${selectedPlan?.id ?? 0}:${selectedDraft?.id ?? 0}:${selectedReport?.id ?? 0}:${selectedScenes.length}`;
   const materialPayload = () => ({
     material: [
       usableMaterial,
@@ -2428,7 +2579,8 @@ function StudioPanel({
     trend_snapshot_id: trendId,
     style_reference_book_id: form.style_reference_book_id ?? null,
     preset_id: presetId,
-    target_words: targetWords
+    target_words: targetWords,
+    target_chapters: chapterCount
   });
   const polishPayload = () => ({
     material: materialText,
@@ -2458,14 +2610,21 @@ function StudioPanel({
   useEffect(() => {
     if (!project?.id) return;
     const projectTarget = Math.max(10_000, Number(project.target_words || 2_000_000));
-    const estimatedChapters = Math.max(1, Math.ceil(projectTarget / 3000));
+    const estimatedChapters = Math.max(1, Number(project.target_chapters || Math.ceil(projectTarget / 3000)));
     const checkpointTarget = Number(marathonCheckpoint.target_words ?? 0);
     const checkpointMinimum = Number(marathonCheckpoint.minimum_chapter ?? 0);
     const checkpointMaximum = Number(marathonCheckpoint.max_chapter ?? 0);
     setMarathonTargetWords(checkpointTarget || projectTarget);
+    setChapterCount(estimatedChapters);
     setMarathonMinimumChapter(checkpointMinimum || estimatedChapters);
     setMarathonMaxChapter(checkpointMaximum || Math.max(estimatedChapters + 30, estimatedChapters));
   }, [project?.id, marathonJob?.id]);
+
+  useEffect(() => {
+    if (!project?.id || isPreviewProject) return;
+    if (selectedPlan || selectedDraft || selectedReport || selectedScenes.length) return;
+    onLoadChapter(project.id, chapterNo).catch(() => undefined);
+  }, [project?.id, chapterNo, isPreviewProject, loadedChapterKey]);
 
   useEffect(() => {
     if (!project?.id) {
@@ -2661,7 +2820,8 @@ function StudioPanel({
                       title: form.title || materialTitle || polished?.title_candidates?.[0] || "未命名项目",
                       genre: form.genre || worldType,
                       requirements: studioRequirements,
-                      target_words: targetWords
+                      target_words: targetWords,
+                      target_chapters: chapterCount
                     })
                   }
                 >
@@ -2737,6 +2897,7 @@ function StudioPanel({
                 onStartMarathon(project.id, {
                   start_chapter: Math.max(1, Number(board?.metrics.next_chapter || chapterNo)),
                   target_words: Math.max(10_000, marathonTargetWords),
+                  target_chapters: Math.max(1, Number(project.target_chapters || marathonMinimumChapter)),
                   minimum_chapter: Math.max(1, marathonMinimumChapter),
                   max_chapter: Math.max(marathonMinimumChapter, marathonMaxChapter),
                   audit_every_chapters: Math.max(0, marathonAuditEvery),
@@ -2795,6 +2956,11 @@ function StudioPanel({
               </div>
             </section>
             <div className="chapterTools">
+              {detail?.chapter_window && (
+                <span className="muted chapterWindowStat">
+                  窗口 {detail.chapter_window.start}-{detail.chapter_window.end} · 最新 {detail.chapter_window.latest}
+                </span>
+              )}
               <label className="smallField">
                 <span>章节</span>
                 <input type="number" min={1} value={chapterNo} onChange={(e) => setChapterNo(Number(e.target.value))} />
@@ -2819,6 +2985,7 @@ function StudioPanel({
                     style_reference_book_id: project.style_reference_book_id ?? null,
                     preset_id: presetId,
                     target_words: project.target_words || form.target_words || 300000,
+                    target_chapters: project.target_chapters || chapterCount,
                     start_chapter: chapterNo,
                     count: continueCount,
                     user_direction: direction
@@ -2848,7 +3015,10 @@ function StudioPanel({
             <section className="chapterDesk">
               <div className="deskHeader">
                 <h3>第{chapterNo}章编辑台</h3>
-                <span>{selectedDraft ? `${selectedDraft.word_count} 字 · v${selectedDraft.version}` : "未生成正文"}</span>
+                <span>
+                  {selectedPlan ? `${selectedPlan.status} · 章纲 ${selectedPlan.quality?.score ?? "--"}分 · ` : ""}
+                  {selectedDraft ? `${selectedDraft.word_count} 字 · v${selectedDraft.version}` : "未生成正文"}
+                </span>
               </div>
               <div className="deskGrid editGrid">
                 <FormInput label="章节标题" value={planEdit.title} onChange={(value) => setPlanEdit({ ...planEdit, title: value })} />
@@ -2857,7 +3027,7 @@ function StudioPanel({
                 <FormArea label="细纲" value={planEdit.detailed} onChange={(value) => setPlanEdit({ ...planEdit, detailed: value })} />
               </div>
               <button className="secondary" onClick={() => onSavePlan(project.id, chapterNo, planEdit)}>保存章纲</button>
-              <MiniTable title="本章场景卡" rows={selectedScenes} fields={["scene_index", "title", "goal", "hook"]} />
+              <MiniTable title="本章场景卡" rows={selectedScenes} fields={["scene_index", "title", "goal", "outcome", "status"]} />
               <div className="draftEditor">
                 <FormInput label="正文标题" value={draftEdit.title} onChange={(value) => setDraftEdit({ ...draftEdit, title: value })} />
                 <FormArea label="章节摘要" value={draftEdit.summary} onChange={(value) => setDraftEdit({ ...draftEdit, summary: value })} />
@@ -2882,8 +3052,8 @@ function StudioPanel({
               {selectedReport && <JsonBlock title="本章AI分析" data={selectedReport.report} />}
             </section>
             <div className="columns twoCols">
-              <MiniTable title="故事线" rows={detail?.arcs ?? []} fields={["arc_type", "title", "chapter_start", "chapter_end"]} />
-              <MiniTable title="场景卡" rows={(detail?.scenes ?? []).slice(-16)} fields={["chapter_no", "scene_index", "title", "hook"]} />
+              <MiniTable title="故事线" rows={detail?.arcs ?? []} fields={["arc_type", "title", "chapter_start", "chapter_end", "payoff"]} />
+              <MiniTable title="场景卡" rows={(detail?.scenes ?? []).slice(-16)} fields={["chapter_no", "scene_index", "title", "outcome", "status"]} />
             </div>
             <div className="columns twoCols">
               <MiniTable title="人物" rows={detail?.characters ?? []} fields={["name", "role", "state"]} />
@@ -3782,6 +3952,14 @@ function mergeText(current: string, addition: string) {
   if (!current.trim()) return addition;
   if (current.includes(addition)) return current;
   return `${current.trim()}\n\n${addition}`;
+}
+
+function formatBytes(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return "0 B";
+  if (value < 1024) return `${Math.round(value)} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
 function MiniTable({ title, rows, fields }: { title: string; rows: Array<Record<string, unknown>>; fields: string[] }) {

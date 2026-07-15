@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from sqlmodel import Session, select
 
 from .llm import LLMClient
-from .models import Character, ChapterPlan, Chunk, Clue, Draft, Fact, Relation, WritingProject
+from .models import Character, ChapterPlan, Chunk, Clue, Draft, Fact, Relation, SourceBook, WritingProject
 from .retrieval import delete_book_fts, reciprocal_rank_fusion, search_chunks_fts, upsert_chunk_fts
 
 
@@ -47,7 +47,8 @@ class MemoryIndex:
             return
         embeddings = await self.llm.embed([chunk.content for chunk in chunks])
         for chunk, embedding in zip(chunks, embeddings):
-            chunk.embedding_id = f"book-{chunk.book_id}-chunk-{chunk.id or chunk.chunk_index}"
+            run_part = chunk.analysis_run_id or "legacy"
+            chunk.embedding_id = f"book-{chunk.book_id}-run-{run_part}-chunk-{chunk.id or chunk.chunk_index}"
             chunk.content_sha256 = hashlib.sha256((chunk.content or "").encode("utf-8")).hexdigest()
             chunk.embedding_backend = self.llm.embedding_backend
             session.add(chunk)
@@ -68,6 +69,7 @@ class MemoryIndex:
                             "chapter_id": chunk.chapter_id or 0,
                             "chunk_index": chunk.chunk_index,
                             "chunk_id": chunk.id or 0,
+                            "analysis_run_id": chunk.analysis_run_id or "",
                         }
                         for chunk in chunks
                     ],
@@ -103,12 +105,27 @@ class MemoryIndex:
         if book_id is None:
             return []
 
-        bm25_results = search_chunks_fts(session, query, book_id=book_id, limit=max(limit * 2, 12))
+        book = session.get(SourceBook, book_id)
+        active_run_id = book.active_analysis_run_id if book else None
+        bm25_results = search_chunks_fts(
+            session,
+            query,
+            book_id=book_id,
+            analysis_run_id=active_run_id,
+            limit=max(limit * 2, 12),
+        )
         semantic_results: List[Dict[str, Any]] = []
         if self.chroma:
             try:
                 query_embedding = (await self.llm.embed([query]))[0]
-                where = {"book_id": book_id} if book_id else None
+                where: Optional[Dict[str, Any]] = {"book_id": book_id} if book_id else None
+                if book_id and active_run_id:
+                    where = {
+                        "$and": [
+                            {"book_id": book_id},
+                            {"analysis_run_id": active_run_id},
+                        ]
+                    }
                 results = self.chroma.get_or_create_collection(self.llm.embedding_collection_name).query(
                     query_embeddings=[query_embedding],
                     n_results=max(limit * 2, 12),
@@ -151,6 +168,8 @@ class MemoryIndex:
         statement = select(Chunk)
         if book_id:
             statement = statement.where(Chunk.book_id == book_id)
+        if active_run_id:
+            statement = statement.where(Chunk.analysis_run_id == active_run_id)
         chunks = session.exec(statement).all()
         scored = []
         query_terms = set(query)

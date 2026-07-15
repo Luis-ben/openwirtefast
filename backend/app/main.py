@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from typing import List
 
@@ -7,9 +8,12 @@ from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, We
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func
 from sqlmodel import Session, select
 
-from .analyzer import analyze_book
+from .analysis_runs import analysis_run_payload
+from .analyzer import activate_analysis_chapters, analyze_book
+from .backups import create_database_backup, list_database_backups
 from .book_reports import export_book_report_markdown
 from .book_parser import chapter_stats, read_book_file, split_chapters
 from .character_tasks import character_task_board
@@ -26,10 +30,13 @@ from .jobs import (
     start_job_workers,
     stop_job_workers,
 )
-from .llm import LLMClient
+from .llm import LLMClient, provider_metrics_snapshot
+from .maintenance import maintenance_status, run_trend_refresh, start_maintenance_workers, stop_maintenance_workers
 from .market import project_market_reference
 from .models import (
+    AnalysisRun,
     Chapter,
+    ChapterAnalysis,
     ChapterPlan,
     Character,
     Clue,
@@ -46,10 +53,12 @@ from .models import (
     WritingProject,
     now_utc,
 )
+from .observability import request_metrics_middleware, request_metrics_snapshot
 from .presets import get_preset, list_presets
 from .progress import project_board
 from .rag import MemoryIndex, search_project_memory
 from .schemas import (
+    AnalysisRunRead,
     BookRead,
     ChapterPlanRead,
     ChapterPlanUpdate,
@@ -104,13 +113,16 @@ async def lifespan(app: FastAPI):
     init_db()
     register_default_job_handlers()
     await start_job_workers()
+    await start_maintenance_workers()
     try:
         yield
     finally:
+        await stop_maintenance_workers()
         await stop_job_workers()
 
 
 app = FastAPI(title="Booker AI Novel Studio", version="0.1.0", lifespan=lifespan)
+app.middleware("http")(request_metrics_middleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -129,6 +141,25 @@ def health() -> dict:
 @app.get("/api/system/integrations")
 def get_integration_status() -> dict:
     return integration_status()
+
+
+@app.get("/api/system/metrics")
+def get_system_metrics() -> dict:
+    return {
+        "api": request_metrics_snapshot(),
+        "provider": provider_metrics_snapshot(),
+        "maintenance": maintenance_status(),
+    }
+
+
+@app.get("/api/system/backups")
+def get_database_backups(limit: int = Query(20, ge=1, le=100)) -> dict:
+    return {"backups": list_database_backups(limit)}
+
+
+@app.post("/api/system/backups")
+async def create_database_backup_endpoint() -> dict:
+    return await run_in_threadpool(create_database_backup, "manual", force=True)
 
 
 @app.get("/api/llm/status")
@@ -280,15 +311,34 @@ def get_book(book_id: int, session: Session = Depends(get_session)) -> dict:
     if not book:
         raise HTTPException(status_code=404, detail="Book not found.")
     chapters = session.exec(select(Chapter).where(Chapter.book_id == book_id).order_by(Chapter.chapter_index)).all()
+    chapter_analysis_query = select(ChapterAnalysis).where(ChapterAnalysis.book_id == book_id)
+    if book.active_analysis_run_id:
+        chapter_analysis_query = chapter_analysis_query.where(ChapterAnalysis.run_id == book.active_analysis_run_id)
+    chapter_analysis = {
+        item.chapter_index: safe_json_loads(item.raw_json, {})
+        for item in session.exec(chapter_analysis_query).all()
+    }
     characters = ranked_book_characters(session, book_id, limit=80)
     relations = ranked_book_relations(session, book_id, {item.name for item in characters}, limit=120)
-    facts = session.exec(select(Fact).where(Fact.book_id == book_id).limit(120)).all()
-    clues = session.exec(select(Clue).where(Clue.book_id == book_id).limit(80)).all()
-    style_profiles = session.exec(select(StyleProfile).where(StyleProfile.book_id == book_id).order_by(StyleProfile.id)).all()
+    fact_query = select(Fact).where(Fact.book_id == book_id)
+    clue_query = select(Clue).where(Clue.book_id == book_id)
+    if book.active_analysis_run_id:
+        fact_query = fact_query.where(Fact.analysis_run_id == book.active_analysis_run_id)
+        clue_query = clue_query.where(Clue.analysis_run_id == book.active_analysis_run_id)
+    facts = session.exec(fact_query.limit(120)).all()
+    clues = session.exec(clue_query.limit(80)).all()
+    style_query = select(StyleProfile).where(StyleProfile.book_id == book_id)
+    if book.active_analysis_run_id:
+        style_query = style_query.where(StyleProfile.run_id == book.active_analysis_run_id)
+    style_profiles = session.exec(style_query.order_by(StyleProfile.id)).all()
+    analysis_runs = session.exec(
+        select(AnalysisRun).where(AnalysisRun.book_id == book_id).order_by(AnalysisRun.created_at.desc())
+    ).all()
     return {
         "book": to_book_read(session, book).model_dump(),
         "chapters": [
             {
+                **({key: value for key, value in chapter_analysis.get(chapter.chapter_index, {}).items() if not key.startswith("_")}),
                 "id": chapter.id,
                 "chapter_index": chapter.chapter_index,
                 "title": chapter.title,
@@ -302,7 +352,65 @@ def get_book(book_id: int, session: Session = Depends(get_session)) -> dict:
         "facts": [item.model_dump() for item in facts],
         "clues": [item.model_dump() for item in clues],
         "style_profiles": [to_style_profile_read(item).model_dump() for item in style_profiles],
+        "analysis_runs": [analysis_run_payload(item) for item in analysis_runs],
     }
+
+
+@app.get("/api/books/{book_id}/analysis-runs", response_model=List[AnalysisRunRead])
+def list_book_analysis_runs(
+    book_id: int,
+    session: Session = Depends(get_session),
+) -> List[AnalysisRunRead]:
+    if not session.get(SourceBook, book_id):
+        raise HTTPException(status_code=404, detail="Book not found.")
+    runs = session.exec(
+        select(AnalysisRun).where(AnalysisRun.book_id == book_id).order_by(AnalysisRun.created_at.desc())
+    ).all()
+    return [AnalysisRunRead(**analysis_run_payload(run)) for run in runs]
+
+
+@app.get("/api/books/{book_id}/analysis-runs/{run_id}", response_model=AnalysisRunRead)
+def get_book_analysis_run(
+    book_id: int,
+    run_id: str,
+    session: Session = Depends(get_session),
+) -> AnalysisRunRead:
+    run = session.get(AnalysisRun, run_id)
+    if not run or run.book_id != book_id:
+        raise HTTPException(status_code=404, detail="Analysis run not found.")
+    return AnalysisRunRead(**analysis_run_payload(run, include_result=True))
+
+
+@app.post("/api/books/{book_id}/analysis-runs/{run_id}/activate", response_model=AnalysisRunRead)
+def activate_book_analysis_run(
+    book_id: int,
+    run_id: str,
+    session: Session = Depends(get_session),
+) -> AnalysisRunRead:
+    book = session.get(SourceBook, book_id)
+    run = session.get(AnalysisRun, run_id)
+    if not book or not run or run.book_id != book_id:
+        raise HTTPException(status_code=404, detail="Analysis run not found.")
+    if run.status != "completed":
+        raise HTTPException(status_code=409, detail="Only a completed analysis run can be activated.")
+    for item in session.exec(select(AnalysisRun).where(AnalysisRun.book_id == book_id)).all():
+        item.is_active = item.id == run_id
+        session.add(item)
+    result = safe_json_loads(run.result_json, {})
+    book.active_analysis_run_id = run_id
+    book.summary = str(result.get("summary") or book.summary)
+    style = result.get("style_profile")
+    if isinstance(style, dict):
+        book.style_profile_json = json_dumps(style)
+    book.analysis_mode = run.mode
+    book.llm_mode = run.result_source
+    book.status = "analyzed"
+    book.updated_at = now_utc()
+    session.add(book)
+    activate_analysis_chapters(session, book_id, run_id)
+    session.commit()
+    session.refresh(run)
+    return AnalysisRunRead(**analysis_run_payload(run, include_result=True))
 
 
 @app.get("/api/books/{book_id}/search")
@@ -370,6 +478,16 @@ async def analyze_book_endpoint(
             raise HTTPException(status_code=404, detail="Book not found.")
         if book.duplicate_of_id:
             raise HTTPException(status_code=409, detail=f"该书与书籍 {book.duplicate_of_id} 内容重复，请分析原始记录。")
+        active_jobs = session.exec(
+            select(Job).where(
+                Job.job_type == "book_analysis",
+                Job.status.in_(["queued", "running"]),
+            )
+        ).all()
+        for job in active_jobs:
+            existing = safe_json_loads(job.payload_json, {})
+            if int(existing.get("book_id") or 0) == book_id:
+                return to_job_read(job)
     job_id = await create_durable_job(
         "book_analysis",
         {"book_id": book_id, "mode": mode, "depth": depth},
@@ -392,16 +510,19 @@ async def websocket_analyze_book(websocket: WebSocket, book_id: int):
         depth = params.get("depth")
 
         # 定义进度回调
-        async def progress_callback(percent: int, message: str):
-            try:
-                await websocket.send_json({
+        def progress_callback(percent: int, message: str) -> None:
+            async def send_progress() -> None:
+                try:
+                    await websocket.send_json({
                     "type": "progress",
                     "percent": percent,
                     "message": message,
                     "timestamp": now_utc().isoformat()
-                })
-            except Exception:
-                pass
+                    })
+                except Exception:
+                    pass
+
+            asyncio.create_task(send_progress())
 
         # 执行拆书
         result = await analyze_book(book_id, progress_callback, mode=mode, depth=depth)
@@ -533,6 +654,16 @@ async def fetch_all_trends(
         'total_items': len(result.get('items', [])),
         'message': f'成功抓取 {len(snapshots)} 个平台的趋势数据'
     }
+
+
+@app.get("/api/trends/scheduler")
+def get_trend_scheduler_status() -> dict:
+    return maintenance_status()
+
+
+@app.post("/api/trends/scheduler/run")
+async def run_scheduled_trend_refresh() -> dict:
+    return await run_trend_refresh(force=True)
 
 
 @app.post("/api/trends/seed")
@@ -674,6 +805,7 @@ async def create_project_from_material(
         payload.style_reference_book_id,
         payload.preset_id,
         payload.target_words,
+        payload.target_chapters,
     )
     return to_project_read(project)
 
@@ -685,18 +817,35 @@ def list_projects(session: Session = Depends(get_session)) -> List[ProjectRead]:
 
 
 @app.get("/api/projects/{project_id}")
-def get_project(project_id: int, session: Session = Depends(get_session)) -> dict:
+def get_project(
+    project_id: int,
+    chapter_limit: int = Query(80, ge=10, le=300),
+    before_chapter: int | None = Query(None, ge=1),
+    session: Session = Depends(get_session),
+) -> dict:
     project = session.get(WritingProject, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found.")
-    chapter_plans = session.exec(
-        select(ChapterPlan).where(ChapterPlan.project_id == project_id).order_by(ChapterPlan.chapter_no)
-    ).all()
-    drafts = session.exec(select(Draft).where(Draft.project_id == project_id).order_by(Draft.chapter_no, Draft.version)).all()
-    reports = session.exec(
-        select(QualityReport).where(QualityReport.project_id == project_id).order_by(QualityReport.chapter_no)
-    ).all()
-    structure = project_structure(session, project_id)
+    latest_plan = session.exec(
+        select(func.max(ChapterPlan.chapter_no)).where(ChapterPlan.project_id == project_id)
+    ).one()
+    latest_draft = session.exec(
+        select(func.max(Draft.chapter_no)).where(Draft.project_id == project_id)
+    ).one()
+    latest_chapter = max(int(latest_plan or 0), int(latest_draft or 0))
+    window_end = min(latest_chapter, before_chapter or latest_chapter)
+    window_start = max(1, window_end - chapter_limit + 1) if window_end else 1
+    plan_query = select(ChapterPlan).where(ChapterPlan.project_id == project_id)
+    draft_query = select(Draft).where(Draft.project_id == project_id)
+    report_query = select(QualityReport).where(QualityReport.project_id == project_id)
+    if window_end:
+        plan_query = plan_query.where(ChapterPlan.chapter_no >= window_start, ChapterPlan.chapter_no <= window_end)
+        draft_query = draft_query.where(Draft.chapter_no >= window_start, Draft.chapter_no <= window_end)
+        report_query = report_query.where(QualityReport.chapter_no >= window_start, QualityReport.chapter_no <= window_end)
+    chapter_plans = session.exec(plan_query.order_by(ChapterPlan.chapter_no)).all()
+    drafts = session.exec(draft_query.order_by(Draft.chapter_no, Draft.version)).all()
+    reports = session.exec(report_query.order_by(QualityReport.chapter_no)).all()
+    structure = project_structure(session, project_id, chapter_start=window_start, chapter_end=window_end or None)
     characters = session.exec(select(Character).where(Character.project_id == project_id).limit(80)).all()
     relations = session.exec(select(Relation).where(Relation.project_id == project_id).limit(120)).all()
     return {
@@ -708,6 +857,47 @@ def get_project(project_id: int, session: Session = Depends(get_session)) -> dic
         "scenes": structure["scenes"],
         "characters": [item.model_dump() for item in characters],
         "relations": [item.model_dump() for item in relations],
+        "chapter_window": {
+            "start": window_start if window_end else 0,
+            "end": window_end,
+            "latest": latest_chapter,
+            "limit": chapter_limit,
+            "has_older": window_start > 1,
+        },
+    }
+
+
+@app.get("/api/projects/{project_id}/chapters/{chapter_no}")
+def get_project_chapter(
+    project_id: int,
+    chapter_no: int,
+    session: Session = Depends(get_session),
+) -> dict:
+    if not session.get(WritingProject, project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    plan = session.exec(
+        select(ChapterPlan).where(
+            ChapterPlan.project_id == project_id,
+            ChapterPlan.chapter_no == chapter_no,
+        )
+    ).first()
+    drafts = session.exec(
+        select(Draft)
+        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+        .order_by(Draft.version, Draft.id)
+    ).all()
+    reports = session.exec(
+        select(QualityReport)
+        .where(QualityReport.project_id == project_id, QualityReport.chapter_no == chapter_no)
+        .order_by(QualityReport.id)
+    ).all()
+    structure = project_structure(session, project_id, chapter_start=chapter_no, chapter_end=chapter_no)
+    return {
+        "chapter_no": chapter_no,
+        "plan": to_plan_read(plan).model_dump() if plan else None,
+        "drafts": [to_draft_read(draft).model_dump() for draft in drafts],
+        "reports": [to_report_read(report).model_dump() for report in reports],
+        "scenes": structure["scenes"],
     }
 
 
@@ -1028,6 +1218,7 @@ def _active_project_job(session: Session, project_id: int) -> Job | None:
 
 def to_book_read(session: Session, book: SourceBook, deduplicated: bool = False) -> BookRead:
     style_profile = latest_style_profile_payload(session, book.id) or safe_json_loads(book.style_profile_json, {})
+    active_run = session.get(AnalysisRun, book.active_analysis_run_id) if book.active_analysis_run_id else None
     return BookRead(
         id=book.id,
         title=book.title,
@@ -1044,6 +1235,8 @@ def to_book_read(session: Session, book: SourceBook, deduplicated: bool = False)
         analysis_version=book.analysis_version,
         analysis_mode=book.analysis_mode,
         llm_mode=book.llm_mode,
+        active_analysis_run_id=book.active_analysis_run_id,
+        analysis_result_source=active_run.result_source if active_run else book.llm_mode,
     )
 
 
@@ -1051,6 +1244,7 @@ def to_style_profile_read(profile: StyleProfile) -> StyleProfileRead:
     return StyleProfileRead(
         id=profile.id,
         book_id=profile.book_id,
+        run_id=profile.run_id,
         profile_type=profile.profile_type,
         tone=profile.tone,
         pacing=profile.pacing,
@@ -1066,9 +1260,15 @@ def to_style_profile_read(profile: StyleProfile) -> StyleProfileRead:
 
 
 def latest_style_profile_payload(session: Session, book_id: int) -> dict:
-    profile = session.exec(
-        select(StyleProfile).where(StyleProfile.book_id == book_id).order_by(StyleProfile.id.desc())
-    ).first()
+    book = session.get(SourceBook, book_id)
+    query = select(StyleProfile).where(StyleProfile.book_id == book_id)
+    if book and book.active_analysis_run_id:
+        active_profile = session.exec(
+            query.where(StyleProfile.run_id == book.active_analysis_run_id).order_by(StyleProfile.id.desc())
+        ).first()
+        profile = active_profile
+    else:
+        profile = session.exec(query.order_by(StyleProfile.id.desc())).first()
     if not profile:
         return {}
     return to_style_profile_read(profile).raw or {
@@ -1136,9 +1336,12 @@ def to_project_read(project: WritingProject) -> ProjectRead:
         requirements=project.requirements,
         taboo=project.taboo,
         target_words=project.target_words,
+        target_chapters=project.target_chapters,
         style_reference_book_id=project.style_reference_book_id,
         bible=project.bible,
         outline=project.outline,
+        plan_version=project.plan_version,
+        planning=safe_json_loads(project.planning_json, {}),
         status=project.status,
     )
 
@@ -1152,6 +1355,9 @@ def to_plan_read(plan) -> ChapterPlanRead:
         arc=plan.arc,
         brief=plan.brief,
         detailed=plan.detailed,
+        entry_state=safe_json_loads(plan.entry_state_json, {}),
+        exit_state=safe_json_loads(plan.exit_state_json, {}),
+        quality=safe_json_loads(plan.quality_json, {}),
         status=plan.status,
     )
 
@@ -1166,6 +1372,7 @@ def to_draft_read(draft: Draft) -> DraftRead:
         summary=draft.summary,
         word_count=draft.word_count,
         version=draft.version,
+        generation=safe_json_loads(draft.generation_json, {}),
     )
 
 

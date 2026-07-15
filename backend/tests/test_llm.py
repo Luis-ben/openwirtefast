@@ -144,3 +144,24 @@ async def test_chat_applies_configured_and_task_output_limits(monkeypatch):
 
     assert result == "OK"
     assert captured["max_completion_tokens"] == 1800
+
+
+@pytest.mark.asyncio
+async def test_auto_wire_falls_back_to_responses_on_relay_424(monkeypatch):
+    monkeypatch.setattr(LLMClient, "available", property(lambda _self: True))
+    client = LLMClient()
+    client.settings.openai_api_key = "test-secret"
+    client.settings.wire_api = "auto"
+    request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
+    response = httpx.Response(424, request=request)
+
+    async def failed_chat(_payload):
+        raise httpx.HTTPStatusError("dependency failed", request=request, response=response)
+
+    async def working_responses(*_args, **_kwargs):
+        return "OK from responses"
+
+    monkeypatch.setattr(client, "_post_chat", failed_chat)
+    monkeypatch.setattr(client, "_post_responses", working_responses)
+
+    assert await client.chat("system", "user") == "OK from responses"

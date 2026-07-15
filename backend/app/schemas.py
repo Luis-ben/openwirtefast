@@ -55,11 +55,14 @@ class BookRead(BaseModel):
     analysis_version: str = ""
     analysis_mode: str = ""
     llm_mode: str = ""
+    active_analysis_run_id: Optional[str] = None
+    analysis_result_source: str = ""
 
 
 class StyleProfileRead(BaseModel):
     id: int
     book_id: int
+    run_id: str = ""
     profile_type: str
     tone: str
     pacing: str
@@ -71,6 +74,30 @@ class StyleProfileRead(BaseModel):
     reader_rewards: List[str]
     lessons: List[str]
     raw: Dict[str, Any]
+
+
+class AnalysisRunRead(BaseModel):
+    id: str
+    book_id: int
+    config_hash: str = ""
+    mode: str
+    depth: str
+    model: str = ""
+    provider_mode: str = ""
+    status: str
+    stage: str
+    progress: int
+    result_source: str
+    is_active: bool
+    reused_from_run_id: Optional[str] = None
+    checkpoint: Dict[str, Any] = Field(default_factory=dict)
+    quality: Dict[str, Any] = Field(default_factory=dict)
+    error: str = ""
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
 
 
 class JobRead(BaseModel):
@@ -148,6 +175,7 @@ class ProjectCreate(BaseModel):
     requirements: str = ""
     taboo: str = ""
     target_words: int = 0
+    target_chapters: int = Field(default=0, ge=0, le=5000)
     style_reference_book_id: Optional[int] = None
 
 
@@ -158,6 +186,7 @@ class ProjectMaterialPlanRequest(BaseModel):
     style_reference_book_id: Optional[int] = None
     preset_id: str = ""
     target_words: int = 300000
+    target_chapters: int = Field(default=0, ge=0, le=5000)
 
 
 class MaterialPolishRequest(BaseModel):
@@ -178,6 +207,8 @@ class ProjectRead(ProjectCreate):
     id: int
     bible: str
     outline: str
+    plan_version: int = 0
+    planning: Dict[str, Any] = Field(default_factory=dict)
     status: str
 
 
@@ -225,6 +256,7 @@ class ContinueWritingRequest(BaseModel):
 class NovelMarathonRequest(BaseModel):
     start_chapter: int = Field(default=1, ge=1, le=2000)
     target_words: int = Field(default=2_000_000, ge=10_000, le=10_000_000)
+    target_chapters: int = Field(default=0, ge=0, le=5000)
     minimum_chapter: int = Field(default=650, ge=1, le=2000)
     max_chapter: int = Field(default=680, ge=1, le=2000)
     audit_every_chapters: int = Field(default=20, ge=0, le=100)
@@ -239,6 +271,7 @@ class AutoWriteRequest(BaseModel):
     style_reference_book_id: Optional[int] = None
     preset_id: str = ""
     target_words: int = 300000
+    target_chapters: int = Field(default=0, ge=0, le=5000)
     start_chapter: int = 1
     count: int = Field(default=3, ge=1, le=20)
     user_direction: str = ""
@@ -252,6 +285,9 @@ class ChapterPlanRead(BaseModel):
     arc: str
     brief: str
     detailed: str
+    entry_state: Dict[str, Any] = Field(default_factory=dict)
+    exit_state: Dict[str, Any] = Field(default_factory=dict)
+    quality: Dict[str, Any] = Field(default_factory=dict)
     status: str
 
 
@@ -264,6 +300,7 @@ class DraftRead(BaseModel):
     summary: str
     word_count: int
     version: int
+    generation: Dict[str, Any] = Field(default_factory=dict)
 
 
 class QualityReportRead(BaseModel):
@@ -285,6 +322,12 @@ class PlotArcRead(BaseModel):
     goal: str
     conflict: str
     payoff: str
+    summary: str = ""
+    promise: str = ""
+    escalation: str = ""
+    emotional_turn: str = ""
+    parent_title: str = ""
+    plan_version: int = 1
     status: str
     order_index: int
 
@@ -301,5 +344,8 @@ class SceneCardRead(BaseModel):
     obstacle: str
     conflict: str
     turn: str
+    outcome: str = ""
     hook: str
+    entry_state: Dict[str, Any] = Field(default_factory=dict)
+    exit_state: Dict[str, Any] = Field(default_factory=dict)
     status: str

@@ -1,8 +1,13 @@
 import hashlib
 import json
 import re
+import threading
+import time
+from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -37,6 +42,55 @@ ENDPOINT_FALLBACK_STATUSES = {
 }
 
 
+_PROVIDER_LOCK = threading.Lock()
+_PROVIDER_REQUESTS = 0
+_PROVIDER_FAILURES = 0
+_PROVIDER_LATENCY_MS = 0.0
+_PROVIDER_ENDPOINTS: Counter[str] = Counter()
+_PROVIDER_STATUSES: Counter[str] = Counter()
+_PROVIDER_LAST: Dict[str, Any] = {}
+
+
+async def _provider_request_hook(request: httpx.Request) -> None:
+    request.extensions["booker_started_at"] = time.perf_counter()
+
+
+async def _provider_response_hook(response: httpx.Response) -> None:
+    global _PROVIDER_REQUESTS, _PROVIDER_FAILURES, _PROVIDER_LATENCY_MS, _PROVIDER_LAST
+    started = float(response.request.extensions.get("booker_started_at") or time.perf_counter())
+    elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000)
+    parsed = urlparse(str(response.request.url))
+    endpoint = parsed.path or "/"
+    status = str(response.status_code)
+    with _PROVIDER_LOCK:
+        _PROVIDER_REQUESTS += 1
+        _PROVIDER_LATENCY_MS += elapsed_ms
+        _PROVIDER_ENDPOINTS[endpoint] += 1
+        _PROVIDER_STATUSES[status] += 1
+        if response.status_code >= 400:
+            _PROVIDER_FAILURES += 1
+        _PROVIDER_LAST = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "host": parsed.hostname or "",
+            "endpoint": endpoint,
+            "status": response.status_code,
+            "latency_ms": round(elapsed_ms, 2),
+        }
+
+
+def provider_metrics_snapshot() -> Dict[str, Any]:
+    with _PROVIDER_LOCK:
+        count = _PROVIDER_REQUESTS
+        return {
+            "request_count": count,
+            "failure_count": _PROVIDER_FAILURES,
+            "average_latency_ms": round(_PROVIDER_LATENCY_MS / count, 2) if count else 0,
+            "endpoints": dict(_PROVIDER_ENDPOINTS.most_common(12)),
+            "statuses": dict(_PROVIDER_STATUSES),
+            "last_request": dict(_PROVIDER_LAST),
+        }
+
+
 def is_retryable_llm_error(exc: BaseException) -> bool:
     # A read timeout can happen after the provider already generated and billed
     # the response, so repeating it automatically risks duplicate work.
@@ -63,6 +117,11 @@ class LLMClient:
     def __init__(self) -> None:
         self.settings = get_settings()
         self._bge_model: Any = None
+        self._analysis_calls: Dict[str, int] = {
+            "api": 0,
+            "fallback": 0,
+            "parse_fallback": 0,
+        }
 
     @property
     def available(self) -> bool:
@@ -108,6 +167,7 @@ class LLMClient:
         from .utils import safe_json_loads
 
         if not self.available and self.settings.allow_fake_llm:
+            self._analysis_calls["fallback"] += 1
             return fallback
 
         content = await self.chat(
@@ -118,7 +178,14 @@ class LLMClient:
             max_output_tokens=max_output_tokens,
             stream=stream,
         )
-        return safe_json_loads(content, fallback)
+        self._analysis_calls["api"] += 1
+        marker = object()
+        parsed = safe_json_loads(content, marker)
+        if parsed is marker:
+            self._analysis_calls["parse_fallback"] += 1
+            self._analysis_calls["fallback"] += 1
+            return fallback
+        return parsed
 
     async def chat_structured(
         self,
@@ -233,7 +300,7 @@ class LLMClient:
             try:
                 return await self._post_chat(payload)
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in {400, 404, 405, 415, 422}:
+                if exc.response.status_code not in {400, 404, 405, 415, 422, 424, 501}:
                     raise
                 return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
             except RuntimeError:
@@ -257,6 +324,8 @@ class LLMClient:
             "embedding_backend": self.embedding_backend,
             "embedding_collection": self.embedding_collection_name,
             "semantic_embeddings": self.embedding_backend != "hash_ngram",
+            "analysis_calls": dict(self._analysis_calls),
+            "provider_metrics": provider_metrics_snapshot(),
         }
 
     async def smoke_test(self) -> Dict[str, Any]:
@@ -286,7 +355,10 @@ class LLMClient:
         last_response: Optional[httpx.Response] = None
         last_parse_error: Optional[Exception] = None
         timeout = max(30, int(self.settings.llm_request_timeout_seconds or 240))
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"request": [_provider_request_hook], "response": [_provider_response_hook]},
+        ) as client:
             for endpoint in self._endpoint_candidates("chat/completions"):
                 candidate = dict(payload)
                 response = await client.post(endpoint, headers=headers, json=candidate)
@@ -360,7 +432,10 @@ class LLMClient:
         last_response: Optional[httpx.Response] = None
         last_parse_error: Optional[Exception] = None
         timeout = max(30, int(self.settings.llm_request_timeout_seconds or 240))
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"request": [_provider_request_hook], "response": [_provider_response_hook]},
+        ) as client:
             for endpoint in self._endpoint_candidates("responses"):
                 candidate = dict(payload)
                 response = await client.post(endpoint, headers=headers, json=candidate)
@@ -519,7 +594,10 @@ class LLMClient:
         headers = self._auth_headers()
         payload = {"model": self.settings.embedding_model, "input": texts}
         try:
-            async with httpx.AsyncClient(timeout=120) as client:
+            async with httpx.AsyncClient(
+                timeout=120,
+                event_hooks={"request": [_provider_request_hook], "response": [_provider_response_hook]},
+            ) as client:
                 for endpoint in self._endpoint_candidates("embeddings"):
                     response = await client.post(endpoint, headers=headers, json=payload)
                     if response.status_code in ENDPOINT_FALLBACK_STATUSES:

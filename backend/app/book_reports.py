@@ -27,16 +27,22 @@ def export_book_report_markdown(session: Session, book_id: int, output_dir: Path
     ).all()
     characters = ranked_book_characters(session, book_id, limit=160)
     relations = ranked_book_relations(session, book_id, {item.name for item in characters}, limit=240)
-    facts = session.exec(select(Fact).where(Fact.book_id == book_id).order_by(Fact.chapter_no, Fact.id)).all()
-    clues = session.exec(select(Clue).where(Clue.book_id == book_id).order_by(Clue.introduced_chapter, Clue.id)).all()
+    fact_query = select(Fact).where(Fact.book_id == book_id)
+    clue_query = select(Clue).where(Clue.book_id == book_id)
+    if book.active_analysis_run_id:
+        fact_query = fact_query.where(Fact.analysis_run_id == book.active_analysis_run_id)
+        clue_query = clue_query.where(Clue.analysis_run_id == book.active_analysis_run_id)
+    facts = session.exec(fact_query.order_by(Fact.chapter_no, Fact.id)).all()
+    clues = session.exec(clue_query.order_by(Clue.introduced_chapter, Clue.id)).all()
 
     safe_title = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in book.title)[:60] or f"book_{book_id}"
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{safe_title}_拆书报告.md"
 
-    style_record = session.exec(
-        select(StyleProfile).where(StyleProfile.book_id == book_id).order_by(StyleProfile.id.desc())
-    ).first()
+    style_query = select(StyleProfile).where(StyleProfile.book_id == book_id)
+    if book.active_analysis_run_id:
+        style_query = style_query.where(StyleProfile.run_id == book.active_analysis_run_id)
+    style_record = session.exec(style_query.order_by(StyleProfile.id.desc())).first()
     style_profile = safe_json_loads(style_record.raw_json, {}) if style_record else safe_json_loads(book.style_profile_json, {})
     style_lessons = safe_json_loads(style_record.lessons_json, []) if style_record else []
     strategy = style_profile.get("analysis_strategy", {}) if isinstance(style_profile, dict) else {}

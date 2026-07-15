@@ -32,7 +32,7 @@ def project_board(session: Session, project_id: int) -> Dict[str, Any]:
     total_words = sum(draft.word_count or len(draft.content) for draft in drafts)
     target_words = project.target_words or 0
     avg_words = int(total_words / len(drafts)) if drafts else 0
-    estimated_target_chapters = _estimated_target_chapters(target_words, avg_words, chapter_span)
+    estimated_target_chapters = project.target_chapters or _estimated_target_chapters(target_words, avg_words, chapter_span)
 
     arc_rows = _arc_rows(arcs, plans, drafts, scenes, facts, clues, latest_chapter, next_chapter)
     small_stories = _small_story_rows(arcs, plans, drafts, scenes, clues, chapter_span, next_chapter)
@@ -46,6 +46,7 @@ def project_board(session: Session, project_id: int) -> Dict[str, Any]:
             "title": project.title,
             "genre": project.genre,
             "target_words": target_words,
+            "target_chapters": project.target_chapters,
             "status": project.status,
         },
         "metrics": {
@@ -104,6 +105,12 @@ def _arc_rows(
                 "goal": arc.goal,
                 "conflict": arc.conflict,
                 "payoff": arc.payoff,
+                "summary": arc.summary,
+                "promise": arc.promise,
+                "escalation": arc.escalation,
+                "emotional_turn": arc.emotional_turn,
+                "parent_title": arc.parent_title,
+                "plan_version": arc.plan_version,
                 "planned_count": len(range_plans),
                 "draft_count": len(range_drafts),
                 "scene_count": len(range_scenes),
@@ -136,7 +143,7 @@ def _small_story_rows(
             title = item.title
             start = item.chapter_start
             end = item.chapter_end
-            parent = _parent_arc_title(item, arcs)
+            parent = item.parent_title or _parent_arc_title(item, arcs)
         else:
             title = item["title"]
             start = item["chapter_start"]

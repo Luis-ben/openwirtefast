@@ -46,6 +46,7 @@ async def plan_project_from_material(
     style_reference_book_id: Optional[int] = None,
     preset_id: str = "",
     target_words: int = 300000,
+    target_chapters: int = 0,
 ) -> WritingProject:
     llm = LLMClient()
     style = _style_reference(session, style_reference_book_id)
@@ -130,6 +131,7 @@ async def plan_project_from_material(
         requirements=str(data.get("requirements") or material[:2000]),
         taboo=str(data.get("taboo") or "避免照搬素材原文。"),
         target_words=target_words,
+        target_chapters=target_chapters or max(1, round(target_words / 2500)),
         style_reference_book_id=style_reference_book_id,
         bible=str(data.get("bible") or ""),
         outline=str(data.get("outline") or ""),
@@ -138,7 +140,32 @@ async def plan_project_from_material(
     session.add(project)
     session.commit()
     session.refresh(project)
-    persist_plot_arcs(session, project.id, data.get("plot_arcs", []))
+    architecture = await generate_story_architecture(
+        llm,
+        project,
+        seed=data,
+        target_chapters=project.target_chapters,
+        style=style,
+        trend=trend,
+        preset=preset,
+    )
+    project.plan_version = 1
+    project.planning_json = json_dumps(
+        {
+            "plan_version": 1,
+            "target_chapters": project.target_chapters,
+            "volume_count": len([item for item in architecture if item.get("arc_type") == "volume"]),
+            "arc_count": len(architecture),
+            "result_source": _architecture_result_source(architecture),
+            "architecture": architecture,
+        }
+    )
+    project.outline = "\n\n".join(
+        part for part in [project.outline, format_story_architecture(architecture)] if part
+    )
+    session.add(project)
+    session.commit()
+    persist_plot_arcs(session, project.id, architecture or data.get("plot_arcs", []), plan_version=1)
     persist_extractions(session, project_id=project.id, data=data)
     ensure_project_protagonist(session, project, material)
     project.updated_at = now_utc()
@@ -400,16 +427,326 @@ async def generate_bible_and_outline(
         temperature=0.5,
         max_output_tokens=1600,
     )
+    target_chapters = project.target_chapters or max(20, round((project.target_words or 300000) / 2500))
+    architecture = await generate_story_architecture(
+        llm,
+        project,
+        seed=data,
+        target_chapters=target_chapters,
+        style=style,
+        trend=trend,
+        preset=preset,
+    )
+    project.target_chapters = target_chapters
+    project.plan_version = max(0, project.plan_version) + 1
     project.bible = str(data.get("bible", ""))
-    project.outline = str(data.get("outline", ""))
+    base_outline = str(data.get("outline", ""))
+    architecture_outline = format_story_architecture(architecture)
+    project.outline = "\n\n".join(part for part in [base_outline, architecture_outline] if part)
+    project.planning_json = json_dumps(
+        {
+            "plan_version": project.plan_version,
+            "target_chapters": target_chapters,
+            "volume_count": len([item for item in architecture if item.get("arc_type") == "volume"]),
+            "arc_count": len(architecture),
+            "result_source": _architecture_result_source(architecture),
+            "architecture": architecture,
+        }
+    )
     project.status = "outlined"
     project.updated_at = now_utc()
     session.add(project)
-    persist_plot_arcs(session, project.id, data.get("plot_arcs", []))
+    persist_plot_arcs(
+        session,
+        project.id,
+        architecture or data.get("plot_arcs", []),
+        plan_version=project.plan_version,
+    )
     persist_extractions(session, project_id=project.id, data=data)
     session.commit()
     session.refresh(project)
     return project
+
+
+async def generate_story_architecture(
+    llm: LLMClient,
+    project: WritingProject,
+    *,
+    seed: Dict[str, Any],
+    target_chapters: int,
+    style: str,
+    trend: str,
+    preset: str,
+) -> List[Dict[str, Any]]:
+    """Plan a long book in bounded batches so a 600+ chapter outline is not one model response."""
+    if target_chapters <= 180:
+        volume_span = 30
+    elif target_chapters <= 500:
+        volume_span = 40
+    else:
+        volume_span = 50
+    specs = [
+        {
+            "volume_index": index + 1,
+            "chapter_start": start,
+            "chapter_end": min(target_chapters, start + volume_span - 1),
+        }
+        for index, start in enumerate(range(1, target_chapters + 1, volume_span))
+    ]
+    semaphore = asyncio.Semaphore(2)
+
+    async def plan_batch(batch: List[Dict[str, int]]) -> List[Dict[str, Any]]:
+        fallback = {"volumes": [_fallback_volume(item, project) for item in batch]}
+        prompt = f"""请规划原创长篇小说的一组分卷，输出合法 JSON：
+{{
+  "volumes": [{{
+    "volume_index": 1,
+    "title": "分卷名",
+    "summary": "本卷讲什么",
+    "goal": "主角本卷目标",
+    "conflict": "核心对立",
+    "promise": "对读者的阶段承诺",
+    "escalation": "压力如何升级",
+    "emotional_turn": "人物关系/情绪转折",
+    "payoff": "卷末硬兑现",
+    "next_hook": "下一卷入口",
+    "major_stories": [{{"title":"大故事","goal":"目标","conflict":"冲突","payoff":"兑现"}}]
+  }}]
+}}
+
+必须遵守：
+- 只规划给定卷号和章节范围，不改章节边界。
+- 每卷设计 2-3 个大故事；目标、阻碍、升级、代价、兑现必须形成因果链。
+- 不逐章展开，不复制榜单作品或参考书设定。
+- 每卷控制在 260 字以内，总输出控制在 1500 个汉字以内。
+
+项目：{project.title}
+题材：{project.genre}
+主角：{project.protagonist}
+总规模：{target_chapters} 章 / {project.target_words} 字
+核心圣经草案：{str(seed.get('bible', ''))[:3500]}
+高层大纲草案：{str(seed.get('outline', ''))[:2600]}
+用户要求：{project.requirements[:2400]}
+文风约束：{style[:1200]}
+题材模板：{preset[:1200]}
+趋势信号：{trend[:800]}
+本批范围：{json_dumps(batch)}"""
+        async with semaphore:
+            generation_source = "api"
+            try:
+                data = await llm.chat_json(
+                    SYSTEM_WRITER,
+                    prompt,
+                    fallback=fallback,
+                    temperature=0.35,
+                    max_output_tokens=1800,
+                )
+            except Exception:
+                data = fallback
+                generation_source = "local_fallback"
+            if data is fallback:
+                generation_source = "local_fallback"
+        raw_volumes = data.get("volumes", []) if isinstance(data, dict) else []
+        if generation_source == "api" and (
+            not isinstance(raw_volumes, list)
+            or len([item for item in raw_volumes if isinstance(item, dict)]) < len(batch)
+        ):
+            generation_source = "partial"
+        return _normalize_volume_batch(batch, raw_volumes, project, generation_source)
+
+    batches = [specs[index : index + 3] for index in range(0, len(specs), 3)]
+    planned = await asyncio.gather(*(plan_batch(batch) for batch in batches))
+    arcs = [item for batch in planned for item in batch]
+    return sorted(arcs, key=lambda item: (int(item.get("chapter_start", 0)), 0 if item.get("arc_type") == "volume" else 1))
+
+
+def _fallback_volume(spec: Dict[str, int], project: WritingProject) -> Dict[str, Any]:
+    index = int(spec["volume_index"])
+    return {
+        **spec,
+        "title": f"第{index}卷：阶段目标与压力升级",
+        "summary": f"{project.protagonist or '主角'}围绕长期目标完成第{index}次地图、势力或能力阶段推进。",
+        "goal": "取得本阶段关键资源、资格或真相",
+        "conflict": "外部势力、规则代价与人物关系同时施压",
+        "promise": "阶段成长、关系变化和核心线索均有可见进展",
+        "escalation": "先受限与试错，再扩大对立，最后承担代价完成选择",
+        "emotional_turn": "关键关系从试探进入结盟、决裂或重新定义",
+        "payoff": "完成阶段硬兑现，并改变后续力量或信息格局",
+        "next_hook": "兑现背后暴露更高层冲突",
+        "major_stories": [],
+    }
+
+
+def _normalize_volume_batch(
+    specs: List[Dict[str, int]],
+    raw_volumes: Any,
+    project: WritingProject,
+    generation_source: str = "api",
+) -> List[Dict[str, Any]]:
+    raw_list = [item for item in raw_volumes if isinstance(item, dict)] if isinstance(raw_volumes, list) else []
+    by_index = {_to_int(item.get("volume_index"), 0): item for item in raw_list}
+    arcs: List[Dict[str, Any]] = []
+    for position, spec in enumerate(specs):
+        raw = by_index.get(spec["volume_index"]) or (raw_list[position] if position < len(raw_list) else {})
+        fallback = _fallback_volume(spec, project)
+        volume = {
+            **fallback,
+            **{key: value for key, value in raw.items() if key not in {"chapter_start", "chapter_end", "volume_index"}},
+            **spec,
+            "arc_type": "volume",
+            "parent_title": "全书蓝图",
+            "generation_source": generation_source,
+        }
+        volume["title"] = str(volume.get("title") or fallback["title"])
+        arcs.append(volume)
+
+        chapter_count = spec["chapter_end"] - spec["chapter_start"] + 1
+        major_count = 2 if chapter_count <= 35 else 3
+        ranges = _partition_chapter_range(spec["chapter_start"], spec["chapter_end"], major_count)
+        raw_major = raw.get("major_stories", []) if isinstance(raw, dict) else []
+        raw_major = [item for item in raw_major if isinstance(item, dict)] if isinstance(raw_major, list) else []
+        for major_index, (start, end) in enumerate(ranges, start=1):
+            item = raw_major[major_index - 1] if major_index <= len(raw_major) else {}
+            arcs.append(
+                {
+                    "arc_type": "major",
+                    "title": str(item.get("title") or f"{volume['title']} · 大故事{major_index}"),
+                    "chapter_start": start,
+                    "chapter_end": end,
+                    "goal": str(item.get("goal") or volume.get("goal") or "推进阶段目标"),
+                    "conflict": str(item.get("conflict") or volume.get("conflict") or "压力升级"),
+                    "payoff": str(item.get("payoff") or (volume.get("payoff") if major_index == major_count else "完成局部兑现")),
+                    "summary": str(item.get("summary") or "围绕本卷目标完成一个可闭环的大故事。"),
+                    "promise": str(item.get("promise") or volume.get("promise") or ""),
+                    "escalation": str(item.get("escalation") or volume.get("escalation") or ""),
+                    "emotional_turn": str(item.get("emotional_turn") or volume.get("emotional_turn") or ""),
+                    "parent_title": volume["title"],
+                    "generation_source": generation_source,
+                }
+            )
+    return arcs
+
+
+def _architecture_result_source(arcs: List[Dict[str, Any]]) -> str:
+    sources = {str(item.get("generation_source") or "api") for item in arcs}
+    if not sources or sources == {"api"}:
+        return "api"
+    if sources == {"local_fallback"}:
+        return "local_fallback"
+    return "partial"
+
+
+def _partition_chapter_range(start: int, end: int, count: int) -> List[tuple[int, int]]:
+    total = max(1, end - start + 1)
+    count = max(1, min(count, total))
+    base, extra = divmod(total, count)
+    ranges: List[tuple[int, int]] = []
+    cursor = start
+    for index in range(count):
+        size = base + (1 if index < extra else 0)
+        ranges.append((cursor, cursor + size - 1))
+        cursor += size
+    return ranges
+
+
+def format_story_architecture(arcs: List[Dict[str, Any]]) -> str:
+    if not arcs:
+        return ""
+    lines = ["【分层故事架构】"]
+    for item in arcs:
+        prefix = "分卷" if item.get("arc_type") == "volume" else "  大故事"
+        lines.append(
+            f"{prefix} 第{item.get('chapter_start')}-{item.get('chapter_end')}章｜{item.get('title')}｜"
+            f"目标：{item.get('goal', '')}｜冲突：{item.get('conflict', '')}｜兑现：{item.get('payoff', '')}"
+        )
+    return "\n".join(lines)
+
+
+async def ensure_story_window(
+    session: Session,
+    llm: LLMClient,
+    project: WritingProject,
+    chapter_no: int,
+) -> None:
+    arcs = session.exec(
+        select(PlotArc).where(PlotArc.project_id == project.id).order_by(PlotArc.chapter_start, PlotArc.order_index)
+    ).all()
+    if any(
+        arc.arc_type in {"minor", "small", "instance"}
+        and arc.chapter_start <= chapter_no <= arc.chapter_end
+        for arc in arcs
+    ):
+        return
+    parents = [
+        arc for arc in arcs
+        if arc.arc_type in {"major", "volume", "main"} and arc.chapter_start <= chapter_no <= arc.chapter_end
+    ]
+    parent = min(parents, key=lambda item: item.chapter_end - item.chapter_start) if parents else None
+    parent_start = parent.chapter_start if parent else max(1, chapter_no - ((chapter_no - 1) % 24))
+    parent_end = parent.chapter_end if parent else min(project.target_chapters or chapter_no + 23, parent_start + 23)
+    window_start = parent_start + ((chapter_no - parent_start) // 24) * 24
+    window_end = min(parent_end, window_start + 23)
+    specs = _small_story_specs(window_start, window_end)
+    fallback = {
+        "small_stories": [
+            {
+                "title": f"{parent.title if parent else project.title} · 小故事{index}",
+                "goal": "完成一个明确行动目标",
+                "conflict": "阻碍升级并迫使人物选择",
+                "turn": "中段信息或关系发生变化",
+                "payoff": "给出阶段结果并留下后续钩子",
+            }
+            for index, _ in enumerate(specs, start=1)
+        ]
+    }
+    prompt = f"""请把当前大故事的一段章节拆成 3-8 章一个的小故事闭环，输出合法 JSON：
+{{"small_stories":[{{"title":"小故事名","goal":"目标","conflict":"阻碍","turn":"转折","payoff":"兑现","promise":"读者期待","emotional_turn":"关系/情绪变化"}}]}}
+
+范围：第{window_start}-{window_end}章
+父级大故事：{parent.title if parent else project.outline[:1000]}
+父级目标：{parent.goal if parent else project.requirements[:800]}
+父级冲突：{parent.conflict if parent else project.taboo[:500]}
+创作圣经：{project.bible[:3000]}
+要求：每个小故事必须有局部兑现，最后一个小故事承接父级高潮；只输出 JSON，总输出不超过900个汉字。"""
+    data = await llm.chat_json(
+        SYSTEM_WRITER,
+        prompt,
+        fallback=fallback,
+        temperature=0.35,
+        max_output_tokens=1100,
+    )
+    raw_items = data.get("small_stories", []) if isinstance(data, dict) else []
+    raw_items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+    normalized: List[Dict[str, Any]] = []
+    for index, (start, end) in enumerate(specs, start=1):
+        item = raw_items[index - 1] if index <= len(raw_items) else fallback["small_stories"][index - 1]
+        normalized.append(
+            {
+                **item,
+                "arc_type": "small",
+                "title": str(item.get("title") or f"小故事{index}"),
+                "chapter_start": start,
+                "chapter_end": end,
+                "goal": str(item.get("goal") or "推进阶段目标"),
+                "conflict": str(item.get("conflict") or "阻碍升级"),
+                "payoff": str(item.get("payoff") or "局部兑现"),
+                "summary": str(item.get("turn") or "目标、阻碍、转折与兑现形成闭环"),
+                "parent_title": parent.title if parent else "",
+            }
+        )
+    persist_plot_arcs(
+        session,
+        project.id,
+        normalized,
+        replace=False,
+        plan_version=max(1, project.plan_version),
+    )
+
+
+def _small_story_specs(start: int, end: int) -> List[tuple[int, int]]:
+    total = max(1, end - start + 1)
+    count = max(1, round(total / 5))
+    return _partition_chapter_range(start, end, count)
 
 
 async def generate_chapter_plan(
@@ -420,6 +757,7 @@ async def generate_chapter_plan(
 ) -> ChapterPlan:
     llm = LLMClient()
     project = _get_project(session, project_id)
+    await ensure_story_window(session, llm, project, chapter_no)
     recent = _recent_context(session, project_id, chapter_no)
     memory = _ledger_context(session, project_id, before_chapter=chapter_no)
     board = project_board(session, project_id)
@@ -448,10 +786,12 @@ async def generate_chapter_plan(
   "arc": "本章所处大故事/小故事位置",
   "brief": "大致剧情走向，200-400字",
   "detailed": "细纲，按场景列出目标、阻碍、冲突、反转、结尾钩子",
-  "scenes": [{{"title":"场景标题","pov":"视角人物","location":"地点","goal":"场景目标","obstacle":"阻碍","conflict":"冲突","turn":"转折","hook":"钩子"}}]
+  "entry_state": {{"time":"入章时间","location":"入章地点","character_states":{{"人物":"状态"}},"open_question":"承接问题"}},
+  "exit_state": {{"time":"出章时间","location":"出章地点","character_states":{{"人物":"变化后状态"}},"new_question":"下一章接口"}},
+  "scenes": [{{"title":"场景标题","pov":"视角人物","location":"地点","goal":"场景目标","obstacle":"阻碍","conflict":"冲突","turn":"转折","outcome":"场景结果","hook":"钩子","entry_state":{{}},"exit_state":{{}}}}]
 }}
 
-总输出控制在 700 个汉字以内，场景保留 3-5 个，信息必须具体可写。
+总输出控制在 900 个汉字以内，场景保留 3-5 个，信息必须具体可写。入章状态必须承接已发生事实，出章状态只能记录本章明确改变的内容。
 
 按优先级和上下文预算编译后的资料：
 {compiled_context["text"]}"""
@@ -471,6 +811,9 @@ async def generate_chapter_plan(
     plan.arc = str(data.get("arc", ""))
     plan.brief = str(data.get("brief", ""))
     plan.detailed = str(data.get("detailed", ""))
+    plan.entry_state_json = json_dumps(data.get("entry_state", {}))
+    plan.exit_state_json = json_dumps(data.get("exit_state", {}))
+    plan.quality_json = json_dumps(chapter_plan_quality(data))
     plan.status = "planned"
     plan.updated_at = now_utc()
     session.add(plan)
@@ -495,6 +838,30 @@ async def generate_draft(
     ).first()
     if not plan:
         plan = await generate_chapter_plan(session, project_id, chapter_no, user_direction)
+    scene_cards = session.exec(
+        select(SceneCard)
+        .where(SceneCard.project_id == project_id, SceneCard.chapter_no == chapter_no)
+        .order_by(SceneCard.scene_index)
+    ).all()
+    scene_context = json_dumps(
+        [
+            {
+                "scene": item.scene_index,
+                "title": item.title,
+                "pov": item.pov,
+                "location": item.location,
+                "goal": item.goal,
+                "obstacle": item.obstacle,
+                "conflict": item.conflict,
+                "turn": item.turn,
+                "outcome": item.outcome,
+                "hook": item.hook,
+                "entry_state": safe_json_loads(item.entry_state_json, {}),
+                "exit_state": safe_json_loads(item.exit_state_json, {}),
+            }
+            for item in scene_cards
+        ]
+    )
 
     recent = _recent_context(session, project_id, chapter_no, limit=3)
     ledger = _ledger_context(session, project_id, before_chapter=chapter_no)
@@ -520,6 +887,7 @@ async def generate_draft(
             ContextSection("全书大纲", project.outline, priority=98, max_chars=7000, required=True),
             ContextSection("本章大致走向", plan.brief, priority=100, max_chars=1800, required=True),
             ContextSection("本章细纲", plan.detailed, priority=100, max_chars=3500, required=True),
+            ContextSection("本章场景执行表", scene_context, priority=100, max_chars=4200, required=bool(scene_cards)),
             ContextSection("最近章节", recent, priority=96, max_chars=5000, required=True),
             ContextSection("事实与伏笔账本", ledger, priority=97, max_chars=5000, required=True),
             ContextSection("阶段看板", board_context, priority=76, max_chars=2600),
@@ -546,6 +914,7 @@ async def generate_draft(
 - 原创表达，不复制参考文本句子。
 - 严格承接最近章节和事实账本，避免人物状态错乱。
 - 先按章纲完成主线，再补足细节、动作、心理和对话。
+- 按场景执行表顺序完成目标-冲突-转折-结果；允许自然过渡，不得跳过关键兑现。
 - 正文目标 2200-3000 个汉字；优先保证完整场景、关键兑现和结尾钩子。
 - 章节末尾要留下下一章推进点。
 - 引用标记只用于核对来源，不得出现在正文。
@@ -589,6 +958,16 @@ async def generate_draft(
         summary=str(data.get("summary", "")),
         word_count=count_cjk_words(str(data.get("content", ""))),
         version=version,
+        generation_json=json_dumps(
+            {
+                "pipeline": "chapter-plan-scenes-draft-quality-memory-v2",
+                "context_manifest": compiled_context.get("manifest", []),
+                "context_tokens": compiled_context.get("estimated_tokens", 0),
+                "scene_count": len(scene_cards),
+                "plan_quality": safe_json_loads(plan.quality_json, {}),
+                "llm": llm.status(),
+            }
+        ),
     )
     quality_data = await _quality_check_data(session, project, draft)
     return _persist_complete_draft(
@@ -1073,6 +1452,36 @@ def _quality_report_from_data(
     )
 
 
+def _apply_chapter_quality_status(
+    session: Session,
+    project_id: int,
+    chapter_no: int,
+    score: int,
+) -> str:
+    status = "written" if score >= 70 else "needs_revision"
+    plan = session.exec(
+        select(ChapterPlan).where(
+            ChapterPlan.project_id == project_id,
+            ChapterPlan.chapter_no == chapter_no,
+        )
+    ).first()
+    if plan:
+        plan.status = status
+        plan.updated_at = now_utc()
+        session.add(plan)
+    scenes = session.exec(
+        select(SceneCard).where(
+            SceneCard.project_id == project_id,
+            SceneCard.chapter_no == chapter_no,
+        )
+    ).all()
+    for scene in scenes:
+        scene.status = status
+        scene.updated_at = now_utc()
+        session.add(scene)
+    return status
+
+
 def _persist_complete_draft(
     session: Session,
     *,
@@ -1103,6 +1512,12 @@ def _persist_complete_draft(
                 quality_data,
             )
         )
+        _apply_chapter_quality_status(
+            session,
+            draft.project_id,
+            draft.chapter_no,
+            _to_int(quality_data.get("score"), 0),
+        )
         session.commit()
     except Exception:
         session.rollback()
@@ -1124,6 +1539,7 @@ async def quality_check(
     data = await _quality_check_data(session, project, draft)
     report = _quality_report_from_data(project_id, chapter_no, draft_id, data)
     session.add(report)
+    _apply_chapter_quality_status(session, project_id, chapter_no, _to_int(data.get("score"), 0))
     session.commit()
     session.refresh(report)
     return report
@@ -1395,6 +1811,7 @@ async def auto_write_pipeline(
     style_reference_book_id: Optional[int] = None,
     preset_id: str = "",
     target_words: int = 300000,
+    target_chapters: int = 0,
     start_chapter: int = 1,
     count: int = 3,
     user_direction: str = "",
@@ -1413,6 +1830,7 @@ async def auto_write_pipeline(
             style_reference_book_id=style_reference_book_id,
             preset_id=preset_id,
             target_words=target_words,
+            target_chapters=target_chapters,
         )
         project_id = project.id
     else:
@@ -1485,16 +1903,51 @@ def project_memory(session: Session, project_id: int) -> Dict[str, Any]:
     }
 
 
-def project_structure(session: Session, project_id: int) -> Dict[str, Any]:
+def _plot_arc_payload(arc: PlotArc) -> Dict[str, Any]:
+    payload = _serializable_model(arc)
+    payload["raw"] = safe_json_loads(arc.raw_json, {})
+    payload.pop("raw_json", None)
+    return payload
+
+
+def _scene_card_payload(scene: SceneCard) -> Dict[str, Any]:
+    payload = _serializable_model(scene)
+    payload["entry_state"] = safe_json_loads(scene.entry_state_json, {})
+    payload["exit_state"] = safe_json_loads(scene.exit_state_json, {})
+    payload.pop("entry_state_json", None)
+    payload.pop("exit_state_json", None)
+    return payload
+
+
+def _chapter_plan_payload(plan: ChapterPlan) -> Dict[str, Any]:
+    payload = _serializable_model(plan)
+    payload["entry_state"] = safe_json_loads(plan.entry_state_json, {})
+    payload["exit_state"] = safe_json_loads(plan.exit_state_json, {})
+    payload["quality"] = safe_json_loads(plan.quality_json, {})
+    payload.pop("entry_state_json", None)
+    payload.pop("exit_state_json", None)
+    payload.pop("quality_json", None)
+    return payload
+
+
+def project_structure(
+    session: Session,
+    project_id: int,
+    chapter_start: Optional[int] = None,
+    chapter_end: Optional[int] = None,
+) -> Dict[str, Any]:
     arcs = session.exec(
         select(PlotArc).where(PlotArc.project_id == project_id).order_by(PlotArc.order_index, PlotArc.chapter_start)
     ).all()
-    scenes = session.exec(
-        select(SceneCard).where(SceneCard.project_id == project_id).order_by(SceneCard.chapter_no, SceneCard.scene_index)
-    ).all()
+    scene_query = select(SceneCard).where(SceneCard.project_id == project_id)
+    if chapter_start is not None:
+        scene_query = scene_query.where(SceneCard.chapter_no >= chapter_start)
+    if chapter_end is not None:
+        scene_query = scene_query.where(SceneCard.chapter_no <= chapter_end)
+    scenes = session.exec(scene_query.order_by(SceneCard.chapter_no, SceneCard.scene_index)).all()
     return {
-        "arcs": [_serializable_model(arc) for arc in arcs],
-        "scenes": [_serializable_model(scene) for scene in scenes],
+        "arcs": [_plot_arc_payload(arc) for arc in arcs],
+        "scenes": [_scene_card_payload(scene) for scene in scenes],
     }
 
 
@@ -1569,7 +2022,7 @@ async def chapter_context_package(
         "user_direction": user_direction,
         "bible": project.bible,
         "outline": project.outline,
-        "chapter_plan": plan.model_dump() if plan else None,
+        "chapter_plan": _chapter_plan_payload(plan) if plan else None,
         "active_arcs": active_arcs,
         "scene_cards": scenes,
         "recent_context": _recent_context(session, project_id, chapter_no, limit=3),
@@ -1585,29 +2038,61 @@ async def chapter_context_package(
     }
 
 
-def persist_plot_arcs(session: Session, project_id: int, arcs: Any) -> None:
+def persist_plot_arcs(
+    session: Session,
+    project_id: int,
+    arcs: Any,
+    *,
+    replace: bool = True,
+    plan_version: int = 1,
+) -> None:
     if not isinstance(arcs, list):
         return
     existing = session.exec(select(PlotArc).where(PlotArc.project_id == project_id)).all()
-    for row in existing:
-        session.delete(row)
+    if replace:
+        for row in existing:
+            session.delete(row)
+        existing = []
+    next_order = max([row.order_index for row in existing] or [0])
     for index, item in enumerate(arcs, start=1):
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or f"故事线 {index}")
-        session.add(
-            PlotArc(
-                project_id=project_id,
-                arc_type=str(item.get("arc_type") or "major"),
-                title=title,
-                chapter_start=_to_int(item.get("chapter_start"), index),
-                chapter_end=_to_int(item.get("chapter_end"), index),
-                goal=str(item.get("goal") or ""),
-                conflict=str(item.get("conflict") or ""),
-                payoff=str(item.get("payoff") or ""),
-                order_index=index,
-            )
+        arc_type = str(item.get("arc_type") or "major")
+        chapter_start = _to_int(item.get("chapter_start"), index)
+        chapter_end = max(chapter_start, _to_int(item.get("chapter_end"), chapter_start))
+        row = next(
+            (
+                candidate
+                for candidate in existing
+                if candidate.arc_type == arc_type
+                and candidate.chapter_start == chapter_start
+                and candidate.chapter_end == chapter_end
+            ),
+            None,
         )
+        if row is None:
+            row = PlotArc(
+                project_id=project_id,
+                arc_type=arc_type,
+                title=title,
+                chapter_start=chapter_start,
+                chapter_end=chapter_end,
+            )
+        row.title = title
+        row.goal = str(item.get("goal") or "")
+        row.conflict = str(item.get("conflict") or "")
+        row.payoff = str(item.get("payoff") or "")
+        row.summary = str(item.get("summary") or "")
+        row.promise = str(item.get("promise") or "")
+        row.escalation = str(item.get("escalation") or "")
+        row.emotional_turn = str(item.get("emotional_turn") or "")
+        row.parent_title = str(item.get("parent_title") or "")
+        row.raw_json = json_dumps(item)
+        row.plan_version = max(1, plan_version)
+        row.order_index = index if replace else (row.order_index or next_order + index)
+        row.updated_at = now_utc()
+        session.add(row)
     session.commit()
 
 
@@ -1634,10 +2119,33 @@ def persist_scene_cards(session: Session, project_id: int, chapter_no: int, scen
                 obstacle=str(item.get("obstacle") or ""),
                 conflict=str(item.get("conflict") or ""),
                 turn=str(item.get("turn") or ""),
+                outcome=str(item.get("outcome") or ""),
                 hook=str(item.get("hook") or ""),
+                entry_state_json=json_dumps(item.get("entry_state", {})),
+                exit_state_json=json_dumps(item.get("exit_state", {})),
             )
         )
     session.commit()
+
+
+def chapter_plan_quality(data: Dict[str, Any]) -> Dict[str, Any]:
+    issues: List[str] = []
+    for key, label in (("brief", "大致走向"), ("detailed", "细纲"), ("arc", "故事位置")):
+        if len(str(data.get(key) or "").strip()) < 12:
+            issues.append(f"{label}过短或缺失")
+    scenes = [item for item in data.get("scenes", []) if isinstance(item, dict)] if isinstance(data.get("scenes"), list) else []
+    if len(scenes) < 2:
+        issues.append("场景卡不足2个")
+    incomplete = 0
+    for scene in scenes:
+        if not scene.get("goal") or not (scene.get("conflict") or scene.get("obstacle")) or not (scene.get("turn") or scene.get("outcome")):
+            incomplete += 1
+    if incomplete:
+        issues.append(f"{incomplete}个场景缺少目标-冲突-转折/结果")
+    if not isinstance(data.get("entry_state"), dict) or not isinstance(data.get("exit_state"), dict):
+        issues.append("缺少入章/出章状态")
+    score = max(0, 100 - len(issues) * 18)
+    return {"score": score, "ok": score >= 70, "issues": issues}
 
 
 def _to_int(value: Any, fallback: int) -> int:
