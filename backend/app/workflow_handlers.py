@@ -11,7 +11,14 @@ from .integrity import mark_analysis_provenance
 from .jobs import ensure_job_active, get_job_checkpoint, register_job_handler, update_job
 from .llm import LLMClient
 from .models import AnalysisRun, Draft, WritingProject, now_utc
-from .writer import auto_write_pipeline, continue_writing, continuity_audit, export_project_markdown
+from .writer import (
+    auto_write_pipeline,
+    continue_writing,
+    continuity_audit,
+    export_project_markdown,
+    restore_draft_version,
+    revise_chapter,
+)
 
 
 def register_default_job_handlers() -> None:
@@ -19,6 +26,8 @@ def register_default_job_handlers() -> None:
     register_job_handler("continue_writing", _run_continue_writing)
     register_job_handler("novel_marathon", _run_novel_marathon)
     register_job_handler("auto_write", _run_auto_write)
+    register_job_handler("revise_chapter", _run_revise_chapter)
+    register_job_handler("restore_draft", _run_restore_draft)
 
 
 async def _run_book_analysis(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -86,6 +95,66 @@ async def _run_continue_writing(job_id: str, payload: Dict[str, Any]) -> Dict[st
             generated = await continue_writing(session, project_id, chapter_no, 1, user_direction)
             drafts.extend(_draft_payload(draft) for draft in generated)
     return {"project_id": project_id, "drafts": drafts}
+
+
+async def _run_revise_chapter(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    project_id = int(payload["project_id"])
+    chapter_no = int(payload["chapter_no"])
+    update_job(
+        job_id,
+        progress=8,
+        message=f"正在读取第 {chapter_no} 章旧稿与质检报告",
+        checkpoint={"project_id": project_id, "chapter_no": chapter_no, "stage": "prepare"},
+        heartbeat=True,
+    )
+    ensure_job_active(job_id)
+    with session_scope() as session:
+        result = await revise_chapter(
+            session,
+            project_id,
+            chapter_no,
+            target_score=int(payload.get("target_score") or 78),
+            max_rounds=int(payload.get("max_rounds") or 1),
+            user_direction=str(payload.get("user_direction") or ""),
+            force=bool(payload.get("force", False)),
+        )
+    update_job(
+        job_id,
+        progress=98,
+        message=f"第 {chapter_no} 章修订完成，得分 {result.get('final_score', 0)}",
+        checkpoint={
+            "stage": "completed",
+            "final_score": result.get("final_score"),
+            "target_reached": result.get("target_reached"),
+            "version": (result.get("draft") or {}).get("version"),
+        },
+        heartbeat=True,
+    )
+    return result
+
+
+async def _run_restore_draft(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    project_id = int(payload["project_id"])
+    chapter_no = int(payload["chapter_no"])
+    draft_id = int(payload["draft_id"])
+    update_job(
+        job_id,
+        progress=10,
+        message=f"正在恢复第 {chapter_no} 章历史版本",
+        checkpoint={"project_id": project_id, "chapter_no": chapter_no, "draft_id": draft_id},
+        heartbeat=True,
+    )
+    ensure_job_active(job_id)
+    with session_scope() as session:
+        result = await restore_draft_version(session, project_id, chapter_no, draft_id)
+    update_job(
+        job_id,
+        progress=98,
+        message=f"第 {chapter_no} 章已恢复为新版本 v{(result.get('draft') or {}).get('version', '')}",
+        checkpoint={"stage": "completed", "version": (result.get("draft") or {}).get("version")},
+        heartbeat=True,
+    )
+    return result
 
 
 async def _run_novel_marathon(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:

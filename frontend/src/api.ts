@@ -1,4 +1,4 @@
-import type { AnalysisRun, Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchResult, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendItem, TrendOverview, TrendSnapshot } from "./types";
+import type { AnalysisRun, Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchResult, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendItem, TrendOverview, TrendSnapshot } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -235,6 +235,24 @@ export const api = {
   exportUrl: (id: number) => `/api/projects/${id}/export`,
   quality: (id: number, chapterNo: number) =>
     request<QualityReport>(`/api/projects/${id}/quality/${chapterNo}`, { method: "POST" }),
+  qualityDebt: (id: number, threshold = 70) =>
+    request<QualityDebt>(`/api/projects/${id}/quality-debt?threshold=${threshold}`),
+  reviseChapter: (
+    id: number,
+    chapterNo: number,
+    payload: { target_score?: number; max_rounds?: number; user_direction?: string; force?: boolean }
+  ) =>
+    request<Job>(`/api/projects/${id}/chapters/${chapterNo}/revision-job`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }),
+  restoreDraft: (id: number, chapterNo: number, draftId: number) =>
+    request<Job>(`/api/projects/${id}/chapters/${chapterNo}/restore-job`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ draft_id: draftId })
+    }),
   audit: (id: number) => request<Record<string, unknown>>(`/api/projects/${id}/audit`),
   deleteChapter: (id: number, chapterNo: number) =>
     request<Record<string, number>>(`/api/projects/${id}/chapters/${chapterNo}`, { method: "DELETE" }),

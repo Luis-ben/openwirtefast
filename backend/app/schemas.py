@@ -128,6 +128,8 @@ class TrendItem(BaseModel):
     platform: str = ""
     source: str = ""
     channel: str = ""
+    category_source: str = ""
+    quality_flags: List[str] = Field(default_factory=list)
 
 
 class TrendImportRequest(BaseModel):
@@ -245,6 +247,17 @@ class DraftUpdate(BaseModel):
     title: str = ""
     content: str
     summary: str = ""
+
+
+class ChapterRevisionRequest(BaseModel):
+    target_score: int = Field(default=78, ge=50, le=95)
+    max_rounds: int = Field(default=1, ge=1, le=3)
+    user_direction: str = ""
+    force: bool = False
+
+
+class DraftRestoreRequest(BaseModel):
+    draft_id: int = Field(gt=0)
 
 
 class ContinueWritingRequest(BaseModel):

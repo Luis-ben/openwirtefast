@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, UnicodeDammit
 from sqlmodel import Session, select
 
 from .config import get_settings
@@ -166,6 +166,118 @@ TREND_SOURCES: Dict[str, Dict[str, str]] = {
 }
 
 
+CATEGORY_RULES: List[tuple[str, tuple[str, ...]]] = [
+    ("仙侠", ("仙侠", "修仙", "仙途", "飞升", "灵根", "宗门", "仙帝", "问道")),
+    ("玄幻", ("玄幻", "武道", "异界", "神魔", "万界", "斗罗", "斗破", "龙族")),
+    ("悬疑", ("悬疑", "推理", "探案", "诡异", "规则怪谈", "刑侦", "谜案", "凶案")),
+    ("科幻", ("科幻", "末世", "星际", "机甲", "赛博", "废土", "进化")),
+    ("历史", ("历史", "朝堂", "权谋", "三国", "大唐", "大明", "争霸", "架空历史")),
+    ("游戏", ("游戏", "电竞", "网游", "玩家", "副本")),
+    ("轻小说", ("轻小说", "二次元", "综漫", "日常", "学院")),
+    ("都市", ("都市", "职场", "神医", "赘婿", "鉴宝", "娱乐圈", "商战")),
+    ("言情", ("言情", "现言", "古言", "甜宠", "婚恋", "豪门", "总裁", "先婚后爱", "宫斗")),
+    ("现实", ("现实", "年代", "种田", "乡村", "家长里短")),
+    ("同人", ("同人", "衍生", "影视世界")),
+]
+
+
+PLATFORM_CATEGORY_FALLBACKS = {
+    "刺猬猫": "轻小说",
+    "晋江文学城": "女频综合",
+    "红袖读书": "女频综合",
+    "云起书院": "女频综合",
+    "潇湘书院": "女频综合",
+    "长佩文学": "女频综合",
+    "起点中文网": "男频综合",
+    "纵横中文网": "男频综合",
+    "17K小说网": "男频综合",
+    "飞卢小说网": "男频综合",
+}
+
+
+def _repair_metadata_text(value: Any) -> str:
+    text = " ".join(str(value or "").split()).strip()
+    if not text:
+        return ""
+    if "\ufffd" in text or "ï¿½" in text:
+        return ""
+    try:
+        repaired = text.encode("latin1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        repaired = ""
+    if repaired and len(re.findall(r"[\u3400-\u9fff]", repaired)) > len(re.findall(r"[\u3400-\u9fff]", text)):
+        return repaired
+    return text
+
+
+def infer_item_category(item: TrendItem) -> tuple[str, str]:
+    existing = _repair_metadata_text(item.category)
+    existing_source = str(item.category_source or "").strip()
+    preserved_source = existing_source if existing_source in {"parser", "heuristic", "platform_fallback"} else "parser"
+    existing_text = " ".join([existing, *[_repair_metadata_text(tag) for tag in item.tags]])
+    for category, keywords in CATEGORY_RULES:
+        if any(keyword in existing_text for keyword in keywords):
+            return category, preserved_source
+    if existing and len(existing) <= 20:
+        return existing, preserved_source
+
+    evidence = " ".join(
+        [
+            _repair_metadata_text(item.title),
+            _repair_metadata_text(item.intro),
+            *[_repair_metadata_text(tag) for tag in item.tags],
+        ]
+    )
+    for category, keywords in CATEGORY_RULES:
+        if any(keyword in evidence for keyword in keywords):
+            return category, "heuristic"
+    platform = _repair_metadata_text(item.platform)
+    for platform_name, category in PLATFORM_CATEGORY_FALLBACKS.items():
+        if platform_name in platform:
+            return category, "platform_fallback"
+    return "", "missing"
+
+
+def normalize_trend_item(item: TrendItem) -> TrendItem:
+    item.title = _repair_metadata_text(item.title)
+    item.author = _repair_metadata_text(item.author)
+    item.intro = _repair_metadata_text(item.intro)
+    item.tags = [value for value in (_repair_metadata_text(tag) for tag in item.tags) if value][:8]
+    item.category, item.category_source = infer_item_category(item)
+    flags = [str(flag) for flag in item.quality_flags if str(flag).strip()]
+    if item.category_source in {"heuristic", "platform_fallback"}:
+        flags.append("category_inferred")
+    if not item.intro:
+        flags.append("missing_intro")
+    if not item.heat:
+        flags.append("missing_heat")
+    item.quality_flags = list(dict.fromkeys(flags))
+    return item
+
+
+def normalized_trend_items(items: List[Any]) -> List[TrendItem]:
+    normalized: List[TrendItem] = []
+    for raw in items:
+        try:
+            item = raw if isinstance(raw, TrendItem) else TrendItem.model_validate(raw)
+        except (TypeError, ValueError):
+            continue
+        item = normalize_trend_item(item)
+        if is_valid_trend_payload(item.model_dump()):
+            normalized.append(item)
+    return normalized
+
+
+def _decode_html_response(response: httpx.Response) -> str:
+    content = bytes(response.content or b"")
+    if not content:
+        return ""
+    declared = str(response.encoding or "").strip().lower()
+    known = [] if declared in {"", "ascii", "iso-8859-1"} else [declared]
+    decoded = UnicodeDammit(content, known_definite_encodings=known, is_html=True).unicode_markup
+    return str(decoded or response.text)
+
+
 async def fetch_qidian_newsign() -> List[TrendItem]:
     settings = get_settings()
     source_url = validate_trend_url("qidian_newsign", settings.qidian_newsign_url)
@@ -260,7 +372,7 @@ async def _fetch_static_html(source: str, url: str) -> str:
                 current = validate_trend_url(source, urljoin(current, location))
                 continue
             response.raise_for_status()
-            return response.text
+            return _decode_html_response(response)
     raise RuntimeError("趋势地址重定向次数过多。")
 
 
@@ -413,6 +525,7 @@ def _stamp_items(items: List[TrendItem], source: str, url: str = "") -> None:
         item.platform = item.platform or meta["platform"]
         item.source = item.source or source
         item.channel = item.channel or meta["channel"]
+        normalize_trend_item(item)
 
 
 def parse_qidian_rank(html: str, base_url: str = "") -> List[TrendItem]:
@@ -550,6 +663,7 @@ def parse_csv_items(content: str, source: str = "csv") -> List[TrendItem]:
 
 
 def analyze_trend_items(items: List[TrendItem]) -> Dict[str, Any]:
+    items = normalized_trend_items(list(items))
     titles = [item.title for item in items]
     intros = [item.intro for item in items]
     tags = [tag for item in items for tag in item.tags]
@@ -681,12 +795,19 @@ def infer_source_quality(items: List[TrendItem]) -> Dict[str, Any]:
     with_category = sum(1 for item in items if item.category)
     with_tags = sum(1 for item in items if item.tags)
     with_heat = sum(1 for item in items if item.heat)
+    inferred_categories = sum(1 for item in items if item.category_source == "heuristic")
+    platform_categories = sum(1 for item in items if item.category_source == "platform_fallback")
+    parser_categories = sum(1 for item in items if item.category_source == "parser")
     return {
         "sample_size": len(items),
         "with_intro": with_intro,
         "with_category": with_category,
         "with_tags": with_tags,
         "with_heat": with_heat,
+        "category_rate": round(with_category / total, 3),
+        "parser_categories": parser_categories,
+        "inferred_categories": inferred_categories,
+        "platform_fallback_categories": platform_categories,
         "score": round((with_intro + with_category + with_tags + with_heat) / (total * 4), 2),
     }
 
@@ -934,6 +1055,7 @@ def save_snapshot(
     provenance: Optional[Dict[str, Any]] = None,
     status: str = "ok",
 ) -> TrendSnapshot:
+    items = normalized_trend_items(list(items))
     analysis = analyze_trend_items(items)
     previous = session.exec(
         select(TrendSnapshot)
@@ -994,6 +1116,78 @@ def compare_trend_snapshots(previous: List[Dict[str, Any]], current: List[Dict[s
         "new_titles": [item.get("title", "") for key, item in current_map.items() if key not in previous_map][:20],
         "dropped_titles": [item.get("title", "") for key, item in previous_map.items() if key not in current_map][:20],
         "rank_changes": moved[:20],
+    }
+
+
+def trend_source_health(snapshots: List[TrendSnapshot]) -> Dict[str, Any]:
+    settings = get_settings()
+    configured = [
+        source.strip()
+        for source in str(settings.trend_poll_sources or "").split(",")
+        if source.strip() in TREND_SOURCES
+    ]
+    latest_any: Dict[str, TrendSnapshot] = {}
+    latest_success: Dict[str, TrendSnapshot] = {}
+    for snapshot in sorted(snapshots, key=lambda item: item.captured_at, reverse=True):
+        latest_any.setdefault(snapshot.source, snapshot)
+        if snapshot.status == "ok" and snapshot.data_kind == "live" and snapshot.item_count:
+            latest_success.setdefault(snapshot.source, snapshot)
+
+    now = datetime.now(timezone.utc)
+    freshness = max(1, int(settings.trend_freshness_minutes or 300))
+    rows: List[Dict[str, Any]] = []
+    for source in configured:
+        meta = _source_meta(source)
+        latest = latest_any.get(source)
+        success = latest_success.get(source)
+        age_minutes = None
+        if success:
+            captured = success.captured_at
+            if captured.tzinfo is None:
+                captured = captured.replace(tzinfo=timezone.utc)
+            age_minutes = max(0, int((now - captured).total_seconds() / 60))
+        latest_failed = bool(
+            latest
+            and latest.status != "ok"
+            and (success is None or latest.captured_at >= success.captured_at)
+        )
+        if latest_failed:
+            health = "failing"
+        elif success is None:
+            health = "never"
+        elif age_minutes is not None and age_minutes > freshness:
+            health = "stale"
+        else:
+            health = "healthy"
+        analysis = safe_json_loads(latest.analysis_json, {}) if latest else {}
+        quality = safe_json_loads(success.analysis_json, {}).get("source_quality", {}) if success else {}
+        rows.append(
+            {
+                "source": source,
+                "platform": meta["platform"],
+                "channel": meta["channel"],
+                "health": health,
+                "last_checked_at": latest.captured_at.isoformat() if latest else None,
+                "last_success_at": success.captured_at.isoformat() if success else None,
+                "age_minutes": age_minutes,
+                "item_count": int(success.item_count) if success else 0,
+                "quality_score": quality.get("score", 0),
+                "category_rate": quality.get("category_rate", 0),
+                "last_error": str(analysis.get("note") or "")[:300] if latest_failed else "",
+            }
+        )
+    order = {"failing": 0, "never": 1, "stale": 2, "healthy": 3}
+    rows.sort(key=lambda item: (order.get(str(item["health"]), 4), str(item["platform"])))
+    return {
+        "freshness_minutes": freshness,
+        "summary": {
+            "configured": len(rows),
+            "healthy": sum(item["health"] == "healthy" for item in rows),
+            "stale": sum(item["health"] == "stale" for item in rows),
+            "failing": sum(item["health"] == "failing" for item in rows),
+            "never": sum(item["health"] == "never" for item in rows),
+        },
+        "sources": rows,
     }
 
 

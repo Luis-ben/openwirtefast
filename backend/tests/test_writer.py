@@ -26,13 +26,123 @@ from backend.app.writer import (
     plan_project_from_material,
     polish_project_material,
     project_memory,
+    project_quality_debt,
     project_structure,
     quality_check,
+    restore_draft_version,
+    revise_chapter,
     save_manual_draft,
     save_manual_draft_only,
     text_similarity,
     update_chapter_plan,
 )
+
+
+def test_project_quality_debt_uses_latest_draft_report():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="质量债务")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        session.add(ChapterPlan(project_id=project.id, chapter_no=1, status="needs_revision"))
+        session.add(ChapterPlan(project_id=project.id, chapter_no=3, status="written"))
+        session.add(Draft(project_id=project.id, chapter_no=1, version=1, title="旧稿", content="旧", word_count=1))
+        latest = Draft(project_id=project.id, chapter_no=1, version=2, title="新稿", content="新", word_count=1)
+        unscored = Draft(project_id=project.id, chapter_no=2, version=1, title="未质检", content="正文", word_count=2)
+        passed = Draft(project_id=project.id, chapter_no=3, version=1, title="通过", content="正文", word_count=2)
+        session.add(latest)
+        session.add(unscored)
+        session.add(passed)
+        session.commit()
+        session.refresh(latest)
+        session.refresh(passed)
+        session.add(QualityReport(project_id=project.id, chapter_no=1, draft_id=latest.id, score=58, report_json='{"issues":["节奏松"],"suggestions":["压缩开场"]}'))
+        session.add(QualityReport(project_id=project.id, chapter_no=3, draft_id=passed.id, score=86, report_json="{}"))
+        session.commit()
+
+        debt = project_quality_debt(session, project.id, threshold=70)
+
+    assert debt["summary"]["chapter_count"] == 3
+    assert debt["summary"]["passing_count"] == 1
+    assert debt["summary"]["debt_count"] == 2
+    assert debt["items"][0]["chapter_no"] in {1, 2}
+    chapter_one = next(item for item in debt["items"] if item["chapter_no"] == 1)
+    assert chapter_one["version"] == 2
+    assert chapter_one["version_count"] == 2
+    assert chapter_one["issues"] == ["节奏松"]
+
+
+@pytest.mark.asyncio
+async def test_restore_draft_version_creates_new_version_and_rebuilds_quality(monkeypatch):
+    async def fake_extract(_session, _project, draft):
+        return {"summary": draft.summary, "characters": [], "relations": [], "facts": [], "clues": []}
+
+    async def fake_quality(_session, _project, _draft):
+        return {"score": 88, "issues": [], "suggestions": [], "quality_mode": "test"}
+
+    monkeypatch.setattr("backend.app.writer._extract_draft_memory_data", fake_extract)
+    monkeypatch.setattr("backend.app.writer._quality_check_data", fake_quality)
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="版本恢复")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        source = Draft(project_id=project.id, chapter_no=7, title="原版", content="应当恢复的正文", summary="原摘要", word_count=8, version=1)
+        session.add(source)
+        session.add(Draft(project_id=project.id, chapter_no=7, title="改坏版", content="错误正文", summary="错误", word_count=4, version=2))
+        session.commit()
+        session.refresh(source)
+
+        result = await restore_draft_version(session, project.id, 7, source.id)
+        restored = session.get(Draft, result["draft"]["id"])
+
+    assert restored.version == 3
+    assert restored.content == "应当恢复的正文"
+    assert safe_json_loads(restored.generation_json, {})["restored_from_draft_id"] == source.id
+    assert result["report"]["score"] == 88
+
+
+@pytest.mark.asyncio
+async def test_revise_chapter_stops_when_target_is_reached(monkeypatch):
+    calls = []
+
+    async def fake_generate(session, project_id, chapter_no, rewrite=False, user_direction=""):
+        calls.append(user_direction)
+        draft = Draft(project_id=project_id, chapter_no=chapter_no, title="修订稿", content="完整修订正文", summary="摘要", word_count=8, version=2)
+        session.add(draft)
+        session.commit()
+        session.refresh(draft)
+        session.add(QualityReport(project_id=project_id, chapter_no=chapter_no, draft_id=draft.id, score=82, report_json='{"issues":[],"suggestions":[]}'))
+        session.commit()
+        return draft
+
+    monkeypatch.setattr("backend.app.writer.generate_draft", fake_generate)
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project = WritingProject(title="自动修订")
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        initial = Draft(project_id=project.id, chapter_no=2, title="初稿", content="正文", summary="摘要", word_count=2, version=1)
+        session.add(initial)
+        session.commit()
+        session.refresh(initial)
+        session.add(QualityReport(project_id=project.id, chapter_no=2, draft_id=initial.id, score=61, report_json='{"issues":["动机弱"],"suggestions":["补足选择代价"]}'))
+        session.commit()
+
+        result = await revise_chapter(session, project.id, 2, target_score=78, max_rounds=3)
+
+    assert len(calls) == 1
+    assert "动机弱" in calls[0]
+    assert result["initial_score"] == 61
+    assert result["final_score"] == 82
+    assert result["target_reached"] is True
+    assert result["draft"]["version"] == 2
 
 
 @pytest.mark.asyncio

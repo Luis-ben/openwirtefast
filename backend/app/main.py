@@ -62,7 +62,9 @@ from .schemas import (
     BookRead,
     ChapterPlanRead,
     ChapterPlanUpdate,
+    ChapterRevisionRequest,
     DraftRead,
+    DraftRestoreRequest,
     DraftUpdate,
     AutoWriteRequest,
     GenerateBibleRequest,
@@ -84,7 +86,18 @@ from .schemas import (
     TrendImportRequest,
     TrendMultiFetchRequest,
 )
-from .trends import fetch_multi_rank_metadata, fetch_rank_metadata, fetch_qidian_newsign, is_valid_trend_payload, parse_csv_items, save_snapshot, seeded_trend_items
+from .trends import (
+    analyze_trend_items,
+    fetch_multi_rank_metadata,
+    fetch_rank_metadata,
+    fetch_qidian_newsign,
+    is_valid_trend_payload,
+    normalized_trend_items,
+    parse_csv_items,
+    save_snapshot,
+    seeded_trend_items,
+    trend_source_health,
+)
 from .utils import count_cjk_words, json_dumps, safe_json_loads
 from .writer import (
     continue_writing,
@@ -98,6 +111,7 @@ from .writer import (
     generate_draft,
     plan_project_from_material,
     polish_project_material,
+    project_quality_debt,
     project_memory,
     project_structure,
     quality_check,
@@ -731,7 +745,8 @@ def trends_overview(session: Session = Depends(get_session)) -> dict:
         latest_by_source.setdefault(snapshot.source, snapshot)
     items = []
     for snapshot in latest_by_source.values():
-        items.extend(item for item in safe_json_loads(snapshot.raw_json, []) if is_valid_trend_payload(item))
+        normalized = normalized_trend_items(safe_json_loads(snapshot.raw_json, []))
+        items.extend(item.model_dump() for item in normalized if is_valid_trend_payload(item.model_dump()))
     platform_counts = {}
     category_counts = {}
     for item in items:
@@ -754,6 +769,7 @@ def trends_overview(session: Session = Depends(get_session)) -> dict:
             for name, count in sorted(category_counts.items(), key=lambda pair: pair[1], reverse=True)[:30]
         ],
         "snapshots": [trend_snapshot_payload(item, include_items=False) for item in latest_by_source.values()],
+        "source_health": trend_source_health(snapshots),
     }
 
 
@@ -1156,6 +1172,18 @@ def export_project(project_id: int, session: Session = Depends(get_session)) -> 
     return FileResponse(str(target), filename=target.name, media_type="text/markdown; charset=utf-8")
 
 
+@app.get("/api/projects/{project_id}/quality-debt")
+def get_project_quality_debt(
+    project_id: int,
+    threshold: int = Query(70, ge=1, le=100),
+    session: Session = Depends(get_session),
+) -> dict:
+    try:
+        return project_quality_debt(session, project_id, threshold)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+
 @app.post("/api/projects/{project_id}/quality/{chapter_no}", response_model=QualityReportRead)
 async def create_quality_report(project_id: int, chapter_no: int, session: Session = Depends(get_session)) -> QualityReportRead:
     draft = session.exec(
@@ -1167,6 +1195,60 @@ async def create_quality_report(project_id: int, chapter_no: int, session: Sessi
         raise HTTPException(status_code=404, detail="Draft not found.")
     report = await quality_check(session, project_id, chapter_no, draft.id)
     return to_report_read(report)
+
+
+@app.post("/api/projects/{project_id}/chapters/{chapter_no}/revision-job", response_model=JobRead)
+async def create_chapter_revision_job(
+    project_id: int,
+    chapter_no: int,
+    payload: ChapterRevisionRequest,
+    session: Session = Depends(get_session),
+) -> JobRead:
+    if not session.get(WritingProject, project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    draft = session.exec(
+        select(Draft).where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+    ).first()
+    if not draft:
+        raise HTTPException(status_code=404, detail="Draft not found.")
+    active_job = _active_project_job(session, project_id)
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=f"项目任务 {active_job.id} 正在运行，请先暂停后再修订章节。",
+        )
+    job_id = await create_durable_job(
+        "revise_chapter",
+        {"project_id": project_id, "chapter_no": chapter_no, **payload.model_dump()},
+        max_attempts=3,
+    )
+    return get_job_read(job_id)
+
+
+@app.post("/api/projects/{project_id}/chapters/{chapter_no}/restore-job", response_model=JobRead)
+async def create_draft_restore_job(
+    project_id: int,
+    chapter_no: int,
+    payload: DraftRestoreRequest,
+    session: Session = Depends(get_session),
+) -> JobRead:
+    if not session.get(WritingProject, project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    draft = session.get(Draft, payload.draft_id)
+    if not draft or draft.project_id != project_id or draft.chapter_no != chapter_no:
+        raise HTTPException(status_code=404, detail="Draft version not found.")
+    active_job = _active_project_job(session, project_id)
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=f"项目任务 {active_job.id} 正在运行，请先暂停后再恢复版本。",
+        )
+    job_id = await create_durable_job(
+        "restore_draft",
+        {"project_id": project_id, "chapter_no": chapter_no, "draft_id": payload.draft_id},
+        max_attempts=3,
+    )
+    return get_job_read(job_id)
 
 
 @app.get("/api/projects/{project_id}/audit")
@@ -1308,6 +1390,7 @@ def get_job_read(job_id: str) -> JobRead:
 
 
 def trend_snapshot_payload(snapshot: TrendSnapshot, include_items: bool = True) -> dict:
+    stored_analysis = safe_json_loads(snapshot.analysis_json, {})
     payload = {
         "id": snapshot.id,
         "source": snapshot.source,
@@ -1319,10 +1402,17 @@ def trend_snapshot_payload(snapshot: TrendSnapshot, include_items: bool = True) 
         "parser_version": snapshot.parser_version,
         "provenance": safe_json_loads(snapshot.provenance_json, {}),
         "captured_at": snapshot.captured_at.isoformat(),
-        "analysis": safe_json_loads(snapshot.analysis_json, {}),
+        "analysis": stored_analysis,
     }
     if include_items:
-        payload["items"] = safe_json_loads(snapshot.raw_json, [])
+        normalized = normalized_trend_items(safe_json_loads(snapshot.raw_json, []))
+        payload["items"] = [item.model_dump() for item in normalized]
+        if normalized:
+            refreshed = analyze_trend_items(normalized)
+            for key in ("delta", "note", "fetch_status"):
+                if key in stored_analysis:
+                    refreshed[key] = stored_analysis[key]
+            payload["analysis"] = refreshed
     return payload
 
 

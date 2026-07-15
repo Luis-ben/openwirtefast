@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from backend.app.llm import ENDPOINT_FALLBACK_STATUSES, LLMClient, is_retryable_llm_error
+from backend.app.llm import ENDPOINT_FALLBACK_STATUSES, LLMClient, _record_provider_usage, is_retryable_llm_error, provider_metrics_snapshot
 from backend.app.schemas import QualityCheckSchema
 
 
@@ -93,6 +93,27 @@ def test_stream_parser_joins_sse_delta_content():
         ]
     )
     assert LLMClient._chat_completion_stream_text(body) == "前半后半"
+
+
+def test_provider_metrics_accumulate_reported_token_usage():
+    before = provider_metrics_snapshot()
+    _record_provider_usage(
+        {
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "total_tokens": 165,
+                "input_tokens_details": {"cached_tokens": 30},
+            }
+        }
+    )
+    after = provider_metrics_snapshot()
+
+    assert after["input_tokens"] - before["input_tokens"] == 120
+    assert after["output_tokens"] - before["output_tokens"] == 45
+    assert after["total_tokens"] - before["total_tokens"] == 165
+    assert after["cached_tokens"] - before["cached_tokens"] == 30
+    assert after["token_reporting"] == "provider_reported"
 
 
 def test_auth_headers_cover_common_relay_modes():

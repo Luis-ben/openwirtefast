@@ -250,6 +250,8 @@ export type TrendItem = {
   platform?: string;
   source?: string;
   channel?: string;
+  category_source?: string;
+  quality_flags?: string[];
 };
 
 export type TrendOverview = {
@@ -260,6 +262,29 @@ export type TrendOverview = {
   platforms: Array<{ name: string; count: number; percent: number }>;
   categories: Array<{ name: string; count: number; percent: number }>;
   snapshots: TrendSnapshot[];
+  source_health?: {
+    freshness_minutes: number;
+    summary: {
+      configured: number;
+      healthy: number;
+      stale: number;
+      failing: number;
+      never: number;
+    };
+    sources: Array<{
+      source: string;
+      platform: string;
+      channel: string;
+      health: "healthy" | "stale" | "failing" | "never" | string;
+      last_checked_at?: string | null;
+      last_success_at?: string | null;
+      age_minutes?: number | null;
+      item_count: number;
+      quality_score: number;
+      category_rate: number;
+      last_error: string;
+    }>;
+  };
 };
 
 export type IntegrationStatus = {
@@ -354,6 +379,33 @@ export type QualityReport = {
   draft_id?: number;
   score: number;
   report: Record<string, unknown>;
+};
+
+export type QualityDebt = {
+  project_id: number;
+  threshold: number;
+  summary: {
+    chapter_count: number;
+    passing_count: number;
+    debt_count: number;
+    critical_count: number;
+    unscored_count: number;
+    average_score: number;
+  };
+  items: Array<{
+    chapter_no: number;
+    draft_id: number;
+    version: number;
+    version_count: number;
+    title: string;
+    word_count: number;
+    score: number | null;
+    status: string;
+    severity: "critical" | "warning" | string;
+    quality_mode: string;
+    issues: string[];
+    suggestions: string[];
+  }>;
 };
 
 export type ProjectMemory = {
@@ -480,6 +532,11 @@ export type ProviderMetrics = {
   request_count: number;
   failure_count: number;
   average_latency_ms: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  cached_tokens?: number;
+  token_reporting?: "provider_reported" | "unavailable" | string;
   endpoints: Record<string, number>;
   statuses: Record<string, number>;
   last_request: {

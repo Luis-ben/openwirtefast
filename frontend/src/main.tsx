@@ -7,7 +7,6 @@ import {
   Bot,
   Brain,
   CheckCircle2,
-  CircleStop,
   FileUp,
   Download,
   FileText,
@@ -30,8 +29,10 @@ import {
   Trash2
 } from "lucide-react";
 import { api } from "./api";
-import type { AnalysisRun, Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchHit, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendOverview, TrendSnapshot } from "./types";
-import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart, QualityRadarChart } from "./charts";
+import type { AnalysisRun, Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchHit, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendOverview, TrendSnapshot } from "./types";
+import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart } from "./charts";
+import { QualityPanel } from "./components/QualityPanel";
+import { JobBanner, MarathonControl, formatInteger } from "./components/JobStatus";
 import "./styles.css";
 
 type Tab = "home" | "books" | "trends" | "trends-overview" | "studio" | "quality" | "settings";
@@ -317,6 +318,7 @@ function App() {
   const [market, setMarket] = useState<MarketReference | null>(null);
   const [board, setBoard] = useState<ProjectBoard | null>(null);
   const [characterTasks, setCharacterTasks] = useState<CharacterTaskBoard | null>(null);
+  const [qualityDebt, setQualityDebt] = useState<QualityDebt | null>(null);
   const [audit, setAudit] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [job, setJob] = useState<Job | null>(null);
@@ -402,6 +404,7 @@ function App() {
       setMarket(demoMarket);
       setBoard(demoBoard);
       setCharacterTasks(demoTasks);
+      setQualityDebt(null);
       return;
     }
     api.project(selectedProjectId).then(setProjectDetail).catch((err) => setError(err.message));
@@ -409,6 +412,7 @@ function App() {
     api.market(selectedProjectId, selectedTrendId).then(setMarket).catch(() => setMarket(null));
     api.board(selectedProjectId).then(setBoard).catch(() => setBoard(null));
     api.characterTasks(selectedProjectId).then(setCharacterTasks).catch(() => setCharacterTasks(null));
+    api.qualityDebt(selectedProjectId).then(setQualityDebt).catch(() => setQualityDebt(null));
   }, [previewMode, selectedProjectId, selectedTrendId, projects]);
 
   useEffect(() => {
@@ -490,6 +494,7 @@ function App() {
         api.market(selectedProjectId, selectedTrendId).then(setMarket).catch(() => setMarket(null));
         api.board(selectedProjectId).then(setBoard).catch(() => setBoard(null));
         api.characterTasks(selectedProjectId).then(setCharacterTasks).catch(() => setCharacterTasks(null));
+        api.qualityDebt(selectedProjectId).then(setQualityDebt).catch(() => setQualityDebt(null));
       }
       return value;
     } catch (err) {
@@ -660,6 +665,7 @@ function App() {
             market={market}
             board={board}
             characterTasks={characterTasks}
+            qualityDebt={qualityDebt}
             marathonJob={marathonJob}
             onLoadChapter={loadProjectChapter}
             onCreate={(payload) => run("创建项目", () => api.createProject(payload), (project) => setSelectedProjectId(project.id))}
@@ -681,6 +687,20 @@ function App() {
             }
             onSaveDraft={(projectId, chapterNo, payload) =>
               run("保存正文", () => api.updateDraft(projectId, chapterNo, payload), () => api.project(projectId).then(setProjectDetail))
+            }
+            onRevise={(projectId, chapterNo, targetScore, maxRounds, instructions) =>
+              run(
+                "启动章节质量修订",
+                () => api.reviseChapter(projectId, chapterNo, {
+                  target_score: targetScore,
+                  max_rounds: maxRounds,
+                  user_direction: instructions
+                }),
+                setJob
+              )
+            }
+            onRestore={(projectId, chapterNo, draftId) =>
+              run("恢复历史版本", () => api.restoreDraft(projectId, chapterNo, draftId), setJob)
             }
             onContinue={(projectId, startChapter, count, direction) =>
               run("启动连续写作", () => api.continueWritingJob(projectId, startChapter, count, direction), setJob)
@@ -723,6 +743,7 @@ function App() {
             project={selectedProject}
             reports={latestReports}
             drafts={projectDetail?.drafts ?? []}
+            debt={qualityDebt}
             audit={audit}
             onAudit={() =>
               selectedProjectId
@@ -732,6 +753,15 @@ function App() {
             onQuality={(chapterNo) =>
               selectedProjectId
                 ? run("重新质检", () => api.quality(selectedProjectId, chapterNo), () => api.project(selectedProjectId).then(setProjectDetail))
+                : Promise.resolve(undefined)
+            }
+            onRevise={(chapterNo) =>
+              selectedProjectId
+                ? run(
+                    "启动章节质量修订",
+                    () => api.reviseChapter(selectedProjectId, chapterNo, { target_score: 78, max_rounds: 1 }),
+                    setJob
+                  )
                 : Promise.resolve(undefined)
             }
           />
@@ -1153,6 +1183,16 @@ function ApiSettingsPanel({
           <div>
             <span>最近状态</span>
             <strong>{metrics?.provider.last_request?.status ?? status?.provider_metrics?.last_request?.status ?? "--"}</strong>
+          </div>
+          <div>
+            <span>已报告 Token</span>
+            <strong>{formatInteger(metrics?.provider.total_tokens ?? status?.provider_metrics?.total_tokens ?? 0)}</strong>
+          </div>
+          <div>
+            <span>输入 / 输出</span>
+            <strong>
+              {formatInteger(metrics?.provider.input_tokens ?? status?.provider_metrics?.input_tokens ?? 0)} / {formatInteger(metrics?.provider.output_tokens ?? status?.provider_metrics?.output_tokens ?? 0)}
+            </strong>
           </div>
           <div>
             <span>趋势后台</span>
@@ -2015,6 +2055,33 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
           <span><b>{overview.data_kinds.failed || 0}</b> 失败记录</span>
         </div>
       )}
+      {overview?.source_health && (
+        <section className="trendSourceHealth" aria-label="趋势来源健康度">
+          <div className="trendHealthHead">
+            <h3>来源健康度</h3>
+            <div>
+              <span><b>{overview.source_health.summary.healthy}</b> 正常</span>
+              <span><b>{overview.source_health.summary.stale}</b> 过期</span>
+              <span><b>{overview.source_health.summary.failing}</b> 失败</span>
+              <span><b>{overview.source_health.summary.never}</b> 未成功</span>
+            </div>
+          </div>
+          <div className="trendHealthGrid">
+            {overview.source_health.sources.map((source) => (
+              <article className={`trendHealthRow ${source.health}`} key={source.source} title={source.last_error || ""}>
+                <div>
+                  <strong>{source.platform}</strong>
+                  <span>{source.channel}</span>
+                </div>
+                <span className="trendHealthState">{trendHealthLabel(source.health)}</span>
+                <span>{source.item_count} 条</span>
+                <span>题材 {Math.round(Number(source.category_rate || 0) * 100)}%</span>
+                <span>{source.last_success_at ? new Date(source.last_success_at).toLocaleString() : "尚无成功记录"}</span>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="trendMetrics">
         <div>
@@ -2325,6 +2392,14 @@ function TrendsPanel({
                 <span>热度</span>
                 <strong>{Number(heatBands.high ?? 0)}/{Number(heatBands.mid ?? 0)}/{Number(heatBands.low ?? 0)}</strong>
               </div>
+              <div>
+                <span>题材覆盖</span>
+                <strong>{Math.round(Number(sourceQuality.category_rate ?? 0) * 100)}%</strong>
+              </div>
+              <div>
+                <span>推断题材</span>
+                <strong>{Number(sourceQuality.inferred_categories ?? 0) + Number(sourceQuality.platform_fallback_categories ?? 0)}</strong>
+              </div>
             </div>
             <div className="signalRows">
               <SignalList title="关键词" items={toTextList(analysis.keywords)} />
@@ -2397,7 +2472,7 @@ function TrendsPanel({
               <SignalList title="机会缺口" items={toTextList(analysis.opportunity_gaps)} />
             </div>
             <SignalList title="工作流建议" items={toTextList(analysis.workflow_recommendation)} />
-            <MiniTable title="榜单元数据" rows={(detail.items ?? []).slice(0, 30)} fields={["rank", "title", "author", "category", "heat"]} />
+            <MiniTable title="榜单元数据" rows={(detail.items ?? []).slice(0, 30)} fields={["rank", "title", "author", "category", "category_source", "heat"]} />
           </>
         ) : (
           <Empty text="选择趋势快照查看分析。" />
@@ -2419,6 +2494,7 @@ function StudioPanel({
   market,
   board,
   characterTasks,
+  qualityDebt,
   marathonJob,
   onLoadChapter,
   onCreate,
@@ -2429,6 +2505,8 @@ function StudioPanel({
   onSavePlan,
   onDraft,
   onSaveDraft,
+  onRevise,
+  onRestore,
   onContinue,
   onAutoWrite,
   onStartMarathon,
@@ -2451,6 +2529,7 @@ function StudioPanel({
   market: MarketReference | null;
   board: ProjectBoard | null;
   characterTasks: CharacterTaskBoard | null;
+  qualityDebt: QualityDebt | null;
   marathonJob: Job | null;
   onLoadChapter: (projectId: number, chapterNo: number) => Promise<ProjectChapterDetail | null>;
   onCreate: (payload: Partial<Project>) => void;
@@ -2481,6 +2560,8 @@ function StudioPanel({
   onSavePlan: (projectId: number, chapterNo: number, payload: Partial<ChapterPlan>) => void;
   onDraft: (projectId: number, chapterNo: number, rewrite: boolean, direction: string) => void;
   onSaveDraft: (projectId: number, chapterNo: number, payload: Pick<Draft, "title" | "content" | "summary">) => void;
+  onRevise: (projectId: number, chapterNo: number, targetScore: number, maxRounds: number, instructions: string) => void;
+  onRestore: (projectId: number, chapterNo: number, draftId: number) => void;
   onContinue: (projectId: number, startChapter: number, count: number, direction: string) => void;
   onAutoWrite: (payload: {
     project_id?: number | null;
@@ -2537,16 +2618,21 @@ function StudioPanel({
   const [memoryHits, setMemoryHits] = useState<ProjectSearchHit[]>([]);
   const [context, setContext] = useState<ChapterContext | null>(null);
   const [direction, setDirection] = useState("");
+  const [revisionTarget, setRevisionTarget] = useState(78);
+  const [revisionRounds, setRevisionRounds] = useState(1);
+  const [viewDraftId, setViewDraftId] = useState<number | null>(null);
   const [planEdit, setPlanEdit] = useState({ title: "", arc: "", brief: "", detailed: "" });
   const [draftEdit, setDraftEdit] = useState({ title: "", content: "", summary: "" });
   const project = detail?.project;
   const isPreviewProject = project?.status === "preview";
   const selectedPlan = (detail?.plans ?? []).find((plan) => plan.chapter_no === chapterNo);
-  const selectedDraft = [...(detail?.drafts ?? [])]
+  const chapterDrafts = [...(detail?.drafts ?? [])]
     .filter((draft) => draft.chapter_no === chapterNo)
-    .sort((a, b) => b.version - a.version || b.id - a.id)[0];
+    .sort((a, b) => b.version - a.version || b.id - a.id);
+  const latestDraft = chapterDrafts[0];
+  const selectedDraft = chapterDrafts.find((draft) => draft.id === viewDraftId) ?? latestDraft;
   const selectedReport = [...(detail?.reports ?? [])]
-    .filter((report) => report.chapter_no === chapterNo)
+    .filter((report) => report.chapter_no === chapterNo && (!selectedDraft || report.draft_id === selectedDraft.id))
     .sort((a, b) => b.id - a.id)[0];
   const selectedScenes = (detail?.scenes ?? []).filter((scene) => scene.chapter_no === chapterNo);
   const selectedPreset = presets.find((preset) => preset.id === presetId);
@@ -2638,6 +2724,10 @@ function StudioPanel({
     }
     api.memory(project.id).then(setMemory).catch(() => setMemory(null));
   }, [isPreviewProject, project?.id, detail?.drafts.length]);
+
+  useEffect(() => {
+    setViewDraftId(null);
+  }, [project?.id, chapterNo, latestDraft?.id]);
 
   useEffect(() => {
     setPlanEdit({
@@ -2914,6 +3004,26 @@ function StudioPanel({
             </div>
             <MarketPanel market={market} />
             <BoardPanel board={board} />
+            {qualityDebt && (
+              <section className="qualityDebtBand" aria-label="质量债务">
+                <div>
+                  <span>待修章节</span>
+                  <strong>{qualityDebt.summary.debt_count}</strong>
+                </div>
+                <div>
+                  <span>严重问题</span>
+                  <strong>{qualityDebt.summary.critical_count}</strong>
+                </div>
+                <div>
+                  <span>平均质检</span>
+                  <strong>{qualityDebt.summary.average_score || "--"}</strong>
+                </div>
+                <div>
+                  <span>通过章节</span>
+                  <strong>{qualityDebt.summary.passing_count}/{qualityDebt.summary.chapter_count}</strong>
+                </div>
+              </section>
+            )}
             <CharacterTaskPanel board={characterTasks} />
             <GraphView
               title="项目逻辑图谱"
@@ -2970,6 +3080,22 @@ function StudioPanel({
               <button className="primary" onClick={() => onDraft(project.id, chapterNo, false, direction)}>生成正文</button>
               <button className="secondary" onClick={() => onDraft(project.id, chapterNo, true, direction)}>重写</button>
               <label className="smallField">
+                <span>目标分</span>
+                <input type="number" min={50} max={95} value={revisionTarget} onChange={(e) => setRevisionTarget(Number(e.target.value))} />
+              </label>
+              <label className="smallField">
+                <span>修订轮次</span>
+                <input type="number" min={1} max={3} value={revisionRounds} onChange={(e) => setRevisionRounds(Number(e.target.value))} />
+              </label>
+              <button
+                className="secondary"
+                onClick={() => onRevise(project.id, chapterNo, revisionTarget, revisionRounds, direction)}
+                disabled={!latestDraft || marathonActive}
+                title={marathonActive ? "长篇任务运行时先暂停，再修订同一项目" : "根据最新质检保留剧情事实并生成修订版本"}
+              >
+                <Wand2 size={16} /> 质检修订
+              </button>
+              <label className="smallField">
                 <span>连续</span>
                 <input type="number" min={1} max={20} value={continueCount} onChange={(e) => setContinueCount(Number(e.target.value))} />
               </label>
@@ -3017,7 +3143,9 @@ function StudioPanel({
                 <h3>第{chapterNo}章编辑台</h3>
                 <span>
                   {selectedPlan ? `${selectedPlan.status} · 章纲 ${selectedPlan.quality?.score ?? "--"}分 · ` : ""}
-                  {selectedDraft ? `${selectedDraft.word_count} 字 · v${selectedDraft.version}` : "未生成正文"}
+                  {selectedDraft
+                    ? `${selectedDraft.word_count} 字 · v${selectedDraft.version}${selectedDraft.id !== latestDraft?.id ? "（历史）" : "（当前）"}`
+                    : "未生成正文"}
                 </span>
               </div>
               <div className="deskGrid editGrid">
@@ -3029,6 +3157,36 @@ function StudioPanel({
               <button className="secondary" onClick={() => onSavePlan(project.id, chapterNo, planEdit)}>保存章纲</button>
               <MiniTable title="本章场景卡" rows={selectedScenes} fields={["scene_index", "title", "goal", "outcome", "status"]} />
               <div className="draftEditor">
+                {chapterDrafts.length > 0 && (
+                  <div className="draftVersionBar">
+                    <label>
+                      <span>正文版本</span>
+                      <select
+                        value={selectedDraft?.id ?? ""}
+                        onChange={(event) => setViewDraftId(Number(event.target.value))}
+                      >
+                        {chapterDrafts.map((draft) => (
+                          <option key={draft.id} value={draft.id}>
+                            v{draft.version} · {draft.word_count}字{draft.id === latestDraft?.id ? " · 当前" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={!selectedDraft || selectedDraft.id === latestDraft?.id || marathonActive}
+                      onClick={() =>
+                        selectedDraft &&
+                        window.confirm(`确认把第 ${chapterNo} 章 v${selectedDraft.version} 恢复为新的当前版本？`) &&
+                        onRestore(project.id, chapterNo, selectedDraft.id)
+                      }
+                      title={marathonActive ? "长篇任务运行时不能恢复同一项目章节" : "保留全部历史，并把所选旧稿恢复为新版本"}
+                    >
+                      <RotateCcw size={16} /> 恢复此版
+                    </button>
+                  </div>
+                )}
                 <FormInput label="正文标题" value={draftEdit.title} onChange={(value) => setDraftEdit({ ...draftEdit, title: value })} />
                 <FormArea label="章节摘要" value={draftEdit.summary} onChange={(value) => setDraftEdit({ ...draftEdit, summary: value })} />
                 <label className="field">
@@ -3090,154 +3248,6 @@ function StudioPanel({
   );
 }
 
-function QualityPanel({
-  project,
-  reports,
-  drafts,
-  audit,
-  onAudit,
-  onQuality
-}: {
-  project?: Project;
-  reports: QualityReport[];
-  drafts: Draft[];
-  audit: Record<string, unknown> | null;
-  onAudit: () => void | Promise<unknown>;
-  onQuality: (chapterNo: number) => void | Promise<unknown>;
-}) {
-  return (
-    <section className="panel">
-      <div className="panelHead">
-        <h2>{project ? `${project.title} · AI质检` : "AI质检"}</h2>
-        <div className="actions">
-          <button className="primary" onClick={() => onAudit()} disabled={!project}>
-            <Activity size={16} /> 全局审计
-          </button>
-          {drafts.slice(-5).map((draft) => (
-            <button key={draft.id} className="secondary" onClick={() => onQuality(draft.chapter_no)}>
-              第{draft.chapter_no}章
-            </button>
-          ))}
-        </div>
-      </div>
-      {audit && <ForeshadowingPanel audit={audit} />}
-      {audit && <JsonBlock title="全局连续性审计" data={audit} />}
-      <div className="qualityGrid">
-        {reports.map((report) => (
-          <QualityCard key={report.id} report={report} />
-        ))}
-      </div>
-      {!reports.length && <Empty text="生成正文后会自动出现质检报告。" />}
-    </section>
-  );
-}
-
-const DIMENSION_LABELS: Record<string, string> = {
-  coherence: "情节连贯",
-  character_consistency: "人物一致",
-  pacing: "节奏爽点",
-  prose: "文笔质量",
-  theme_fit: "主题贴合",
-  originality: "原创性",
-};
-
-function QualityCard({ report }: { report: QualityReport }) {
-  const data = (report.report ?? {}) as Record<string, any>;
-  const dimensions = (data.dimensions ?? {}) as Record<string, any>;
-  const radarData = Object.entries(dimensions)
-    .map(([key, val]) => {
-      const score = typeof val === "object" && val ? Number(val.score) : Number(val);
-      return {
-        name: DIMENSION_LABELS[key] ?? key,
-        score: Number.isFinite(score) ? score : 0,
-        comment: typeof val === "object" && val ? String(val.comment ?? "") : "",
-      };
-    })
-    .filter((d) => d.score > 0);
-
-  const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
-  const issues = Array.isArray(data.issues) ? data.issues : [];
-
-  return (
-    <article className="qualityCard">
-      <strong>第{report.chapter_no}章 · {report.score}分</strong>
-      {radarData.length >= 3 ? (
-        <>
-          <QualityRadarChart dimensions={radarData} />
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0.5rem", fontSize: "0.82rem", marginTop: "0.5rem" }}>
-            {radarData.map((d) => (
-              <div key={d.name}>
-                <strong>{d.name}：{d.score}</strong>
-                {d.comment && <div style={{ color: "var(--text-muted)" }}>{d.comment}</div>}
-              </div>
-            ))}
-          </div>
-        </>
-      ) : null}
-      {issues.length > 0 && (
-        <div style={{ marginTop: "0.5rem" }}>
-          <h5 style={{ margin: "0 0 0.25rem 0", color: "orange" }}>⚠️ 问题</h5>
-          <ul style={{ margin: 0, paddingLeft: "1.2rem", fontSize: "0.82rem" }}>
-            {issues.map((item: string, idx: number) => <li key={idx}>{item}</li>)}
-          </ul>
-        </div>
-      )}
-      {suggestions.length > 0 && (
-        <div style={{ marginTop: "0.5rem" }}>
-          <h5 style={{ margin: "0 0 0.25rem 0", color: "var(--accent)" }}>💡 修改建议</h5>
-          <ul style={{ margin: 0, paddingLeft: "1.2rem", fontSize: "0.82rem" }}>
-            {suggestions.map((item: string, idx: number) => <li key={idx}>{item}</li>)}
-          </ul>
-        </div>
-      )}
-      <details style={{ marginTop: "0.5rem" }}>
-        <summary style={{ cursor: "pointer", color: "var(--text-muted)", fontSize: "0.82rem" }}>查看完整 JSON</summary>
-        <pre>{JSON.stringify(report.report, null, 2)}</pre>
-      </details>
-    </article>
-  );
-}
-
-function ForeshadowingPanel({ audit }: { audit: Record<string, unknown> }) {
-  const local = (audit?.local_checks ?? {}) as Record<string, any>;
-  const fore = (local?.foreshadowing ?? {}) as Record<string, any>;
-  const open = Array.isArray(fore.open) ? fore.open : [];
-  const stale = Array.isArray(fore.stale) ? fore.stale : [];
-  const resolvedCount = Number(fore.resolved_count ?? 0);
-  if (!open.length && !resolvedCount) return null;
-
-  return (
-    <div className="card" style={{ marginBottom: "1rem" }}>
-      <h4>🪝 伏笔状态机</h4>
-      <div style={{ display: "flex", gap: "1.5rem", marginBottom: "0.75rem", fontSize: "0.9rem" }}>
-        <span>开放 <strong style={{ color: "orange" }}>{fore.open_count ?? open.length}</strong></span>
-        <span>已回收 <strong style={{ color: "green" }}>{resolvedCount}</strong></span>
-        <span>陈旧未回收 <strong style={{ color: "var(--danger, #ee6666)" }}>{stale.length}</strong></span>
-      </div>
-      {open.length > 0 && (
-        <table style={{ width: "100%", fontSize: "0.85rem" }}>
-          <thead>
-            <tr><th>引入章</th><th>伏笔内容</th><th>回收方向</th><th>已开放章数</th></tr>
-          </thead>
-          <tbody>
-            {open.map((item: any, idx: number) => {
-              const isStale = stale.some((s: any) => s.introduced_chapter === item.introduced_chapter && s.content === item.content);
-              return (
-                <tr key={idx} style={isStale ? { background: "rgba(238,102,102,0.12)" } : undefined}>
-                  <td>第{item.introduced_chapter ?? "?"}章</td>
-                  <td>{item.content}</td>
-                  <td style={{ color: "var(--text-muted)" }}>{item.payoff_hint}</td>
-                  <td>{item.chapters_open ?? "-"}{isStale ? " ⚠️" : ""}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
-    </div>
-  );
-}
-
 function WritingWorkflowReference() {
   return (
     <section className="workflowReference">
@@ -3261,177 +3271,6 @@ function WritingWorkflowReference() {
   );
 }
 
-
-function MarathonControl({
-  job,
-  board,
-  targetWords,
-  minimumChapter,
-  maxChapter,
-  auditEvery,
-  onTargetWords,
-  onMinimumChapter,
-  onMaxChapter,
-  onAuditEvery,
-  onStart,
-  onCancel,
-  onRetry,
-  active
-}: {
-  job: Job | null;
-  board: ProjectBoard | null;
-  targetWords: number;
-  minimumChapter: number;
-  maxChapter: number;
-  auditEvery: number;
-  onTargetWords: (value: number) => void;
-  onMinimumChapter: (value: number) => void;
-  onMaxChapter: (value: number) => void;
-  onAuditEvery: (value: number) => void;
-  onStart: () => void;
-  onCancel: () => void;
-  onRetry: () => void;
-  active: boolean;
-}) {
-  const checkpoint = job?.checkpoint ?? {};
-  const completed = Number(checkpoint.completed_chapters ?? board?.metrics.draft_count ?? 0);
-  const currentChapter = Number(checkpoint.chapter_no ?? board?.metrics.next_chapter ?? 1);
-  const totalWords = Number(checkpoint.total_words ?? board?.metrics.total_words ?? 0);
-  const failures = Number(checkpoint.failure_count ?? 0);
-  const retryableTerminal = Boolean(
-    job && ["failed", "cancelled", "interrupted"].includes(job.status) && job.resumable !== false
-  );
-  return (
-    <section className="marathonControl">
-      <div className="marathonHead">
-        <div>
-          <h3>长篇马拉松</h3>
-          <span>{job ? jobStatusLabel(job.status) : "未启动"}</span>
-        </div>
-        <div className="marathonActions">
-          {active ? (
-            <button className="iconButton" title="取消长篇任务" type="button" onClick={onCancel}>
-              <CircleStop size={17} />
-            </button>
-          ) : retryableTerminal ? (
-            <button className="iconButton" title="重试长篇任务" type="button" onClick={onRetry}>
-              <RotateCcw size={17} />
-            </button>
-          ) : (
-            <button className="primary" type="button" onClick={onStart}>
-              <PenLine size={16} /> 启动
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="marathonMetrics">
-        <span><b>{completed}</b> 已完成章节</span>
-        <span><b>{formatInteger(totalWords)}</b> 累计字数</span>
-        <span><b>{currentChapter}</b> 当前章节</span>
-        <span><b>{job?.attempts ?? 0}</b> 请求轮次</span>
-        <span><b>{failures}</b> 自动重试</span>
-        <span><b>{formatHeartbeat(job?.heartbeat_at)}</b> 最近心跳</span>
-      </div>
-      <div className="marathonProgress">
-        <progress value={job?.progress ?? board?.metrics.word_completion ?? 0} max={100} />
-        <span>{job?.progress ?? board?.metrics.word_completion ?? 0}%</span>
-      </div>
-      <div className="marathonFields">
-        <label>
-          <span>目标字数</span>
-          <input type="number" min={10000} step={10000} value={targetWords} disabled={active} onChange={(event) => onTargetWords(Number(event.target.value))} />
-        </label>
-        <label>
-          <span>最少章节</span>
-          <input type="number" min={1} max={2000} value={minimumChapter} disabled={active} onChange={(event) => onMinimumChapter(Number(event.target.value))} />
-        </label>
-        <label>
-          <span>最多章节</span>
-          <input type="number" min={minimumChapter} max={2000} value={maxChapter} disabled={active} onChange={(event) => onMaxChapter(Number(event.target.value))} />
-        </label>
-        <label>
-          <span>审计间隔</span>
-          <input type="number" min={0} max={100} value={auditEvery} disabled={active} onChange={(event) => onAuditEvery(Number(event.target.value))} />
-        </label>
-      </div>
-      {job?.error && ["failed", "interrupted"].includes(job.status) && (
-        <details className="jobError">
-          <summary>失败详情</summary>
-          <pre>{job.error}</pre>
-        </details>
-      )}
-    </section>
-  );
-}
-
-
-function JobBanner({ job, onCancel, onRetry }: { job: Job; onCancel: () => void; onRetry: () => void }) {
-  const terminal = ["done", "failed", "cancelled", "interrupted"].includes(job.status);
-  const completed = Number(job.checkpoint?.completed_chapters ?? 0);
-  const words = Number(job.checkpoint?.total_words ?? 0);
-  return (
-    <div className={job.status === "failed" || job.status === "interrupted" ? "job failed" : "job"}>
-      <div>
-        <strong>{jobTypeLabel(job.job_type)}</strong>
-        <span>{job.message}</span>
-        <small>
-          {completed ? `${completed} 章 · ${formatInteger(words)} 字 · ` : ""}
-          第 {job.attempts ?? 0} 次 · 心跳 {formatHeartbeat(job.heartbeat_at)}
-        </small>
-      </div>
-      <progress value={job.progress} max={100} />
-      <span>{job.progress}%</span>
-      <div className="jobActions">
-        {!terminal && (
-          <button className="iconButton" title="取消任务" onClick={onCancel} type="button">
-            <CircleStop size={16} />
-          </button>
-        )}
-        {terminal && (job.status === "failed" || job.status === "cancelled" || job.status === "interrupted") && job.resumable !== false && (
-          <button className="iconButton" title="重试任务" onClick={onRetry} type="button">
-            <RotateCcw size={16} />
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-
-function jobTypeLabel(value: string) {
-  return ({
-    novel_marathon: "长篇马拉松",
-    analyze_book: "分层拆书",
-    continue_writing: "连续写作",
-    auto_write: "自动写作",
-    trend_fetch: "趋势抓取"
-  } as Record<string, string>)[value] ?? value;
-}
-
-
-function jobStatusLabel(value: string) {
-  return ({
-    queued: "排队中",
-    running: "生成中",
-    done: "已完成",
-    failed: "失败",
-    cancelled: "已取消",
-    interrupted: "已中断"
-  } as Record<string, string>)[value] ?? value;
-}
-
-
-function formatInteger(value: number) {
-  return Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString("zh-CN") : "0";
-}
-
-
-function formatHeartbeat(value?: string | null) {
-  if (!value) return "--";
-  const date = new Date(value.endsWith("Z") || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
-  if (Number.isNaN(date.getTime())) return "--";
-  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
 
 function FormInput({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
   return (
@@ -4004,6 +3843,15 @@ function trendKindLabel(kind?: string) {
     case "failed": return "抓取失败";
     default: return "历史快照";
   }
+}
+
+function trendHealthLabel(value: string) {
+  return ({
+    healthy: "正常",
+    stale: "已过期",
+    failing: "最近失败",
+    never: "未成功"
+  } as Record<string, string>)[value] ?? value;
 }
 
 function formatSearchMetadata(hit: BookSearchHit) {

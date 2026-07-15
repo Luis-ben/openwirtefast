@@ -1332,6 +1332,66 @@ pre {
   font-size: 17px;
 }
 
+.trendSourceHealth {
+  border-block: 1px solid var(--border);
+  margin: 12px 0 18px;
+  padding: 12px 0;
+}
+
+.trendHealthHead,
+.trendHealthHead > div {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.trendHealthHead > div {
+  justify-content: flex-end;
+}
+
+.trendHealthHead span,
+.trendHealthRow span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.trendHealthGrid {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.trendHealthRow {
+  align-items: center;
+  border-left: 3px solid var(--primary);
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(150px, 1fr) 84px 64px 84px minmax(150px, 0.8fr);
+  min-height: 48px;
+  padding: 6px 9px;
+}
+
+.trendHealthRow > div {
+  display: grid;
+  gap: 2px;
+}
+
+.trendHealthRow.stale,
+.trendHealthRow.never {
+  border-left-color: var(--accent);
+}
+
+.trendHealthRow.failing {
+  border-left-color: var(--danger);
+}
+
+.trendHealthState {
+  color: var(--text) !important;
+  font-weight: 700;
+}
+
 .integrationGrid {
   display: grid;
   gap: 8px;
@@ -2314,6 +2374,48 @@ textarea {
   margin-top: 12px;
 }
 
+.draftVersionBar {
+  align-items: end;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+}
+
+.draftVersionBar label {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 5px;
+}
+
+.draftVersionBar label span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.qualityDebtBand {
+  background: var(--surface-2);
+  border-block: 1px solid var(--border);
+  display: grid;
+  gap: 1px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 12px 0;
+}
+
+.qualityDebtBand > div {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+}
+
+.qualityDebtBand span,
+.qualityDebtHead span,
+.qualityDebtRow span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .manuscript {
   background: var(--editor);
   font-family: "Microsoft YaHei", "PingFang SC", "Noto Serif CJK SC", serif;
@@ -2495,11 +2597,167 @@ textarea {
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
 }
 
+.qualityDebtPanel {
+  border-block: 1px solid var(--border);
+  margin-bottom: 14px;
+  padding: 12px 0;
+}
+
+.qualityDebtHead,
+.qualityDebtMetrics {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.qualityDebtMetrics {
+  justify-content: flex-end;
+}
+
+.qualityDebtList {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.qualityDebtRow {
+  align-items: center;
+  border-left: 3px solid var(--accent);
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(150px, 0.55fr) minmax(180px, 1fr) 36px;
+  min-height: 52px;
+  padding: 7px 9px;
+}
+
+.qualityDebtRow.critical {
+  border-left-color: var(--danger);
+}
+
+.qualityDebtRow > div {
+  display: grid;
+  gap: 2px;
+}
+
+.qualityDebtRow p {
+  color: var(--muted);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .qualityCard {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 12px;
+}
+
+.qualityDimensions {
+  display: grid;
+  font-size: 13px;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  margin-top: 8px;
+}
+
+.qualityDimensions > div {
+  display: grid;
+  gap: 3px;
+}
+
+.qualityDimensions span,
+.qualityNotes li {
+  color: var(--muted);
+}
+
+.qualityNotes {
+  margin-top: 10px;
+}
+
+.qualityNotes h5 {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  margin: 0 0 4px;
+}
+
+.qualityNotes.issues h5 {
+  color: var(--danger);
+}
+
+.qualityNotes.suggestions h5 {
+  color: var(--accent);
+}
+
+.qualityNotes ul {
+  font-size: 13px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.qualityJson {
+  margin-top: 12px;
+}
+
+.qualityJson summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.foreshadowingPanel {
+  border-block: 1px solid var(--border);
+  margin-bottom: 14px;
+  padding: 12px 0;
+}
+
+.foreshadowingHead,
+.foreshadowingHead > div,
+.foreshadowingHead h3 {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.foreshadowingHead h3 {
+  gap: 7px;
+}
+
+.foreshadowingHead > div {
+  justify-content: flex-end;
+}
+
+.foreshadowingHead span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.foreshadowingPanel tr.stale {
+  background: var(--danger-soft);
+}
+
+.tableWrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.tableWrap table {
+  border-collapse: collapse;
+  font-size: 13px;
+  min-width: 680px;
+  width: 100%;
+}
+
+.tableWrap th,
+.tableWrap td {
+  border-bottom: 1px solid var(--border);
+  padding: 8px;
+  text-align: left;
+  vertical-align: top;
 }
 
 * {
@@ -2795,5 +3053,28 @@ textarea {
   .marathonMetrics,
   .marathonFields {
     grid-template-columns: 1fr 1fr;
+  }
+
+  .qualityDebtBand {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .qualityDebtRow {
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr) 36px;
+  }
+
+  .qualityDebtRow p {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .trendHealthRow {
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .trendHealthRow > span:nth-of-type(n + 2) {
+    grid-column: 1 / -1;
   }
 }

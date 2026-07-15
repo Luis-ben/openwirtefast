@@ -46,6 +46,10 @@ _PROVIDER_LOCK = threading.Lock()
 _PROVIDER_REQUESTS = 0
 _PROVIDER_FAILURES = 0
 _PROVIDER_LATENCY_MS = 0.0
+_PROVIDER_INPUT_TOKENS = 0
+_PROVIDER_OUTPUT_TOKENS = 0
+_PROVIDER_TOTAL_TOKENS = 0
+_PROVIDER_CACHED_TOKENS = 0
 _PROVIDER_ENDPOINTS: Counter[str] = Counter()
 _PROVIDER_STATUSES: Counter[str] = Counter()
 _PROVIDER_LAST: Dict[str, Any] = {}
@@ -85,10 +89,46 @@ def provider_metrics_snapshot() -> Dict[str, Any]:
             "request_count": count,
             "failure_count": _PROVIDER_FAILURES,
             "average_latency_ms": round(_PROVIDER_LATENCY_MS / count, 2) if count else 0,
+            "input_tokens": _PROVIDER_INPUT_TOKENS,
+            "output_tokens": _PROVIDER_OUTPUT_TOKENS,
+            "total_tokens": _PROVIDER_TOTAL_TOKENS,
+            "cached_tokens": _PROVIDER_CACHED_TOKENS,
+            "token_reporting": "provider_reported" if _PROVIDER_TOTAL_TOKENS else "unavailable",
             "endpoints": dict(_PROVIDER_ENDPOINTS.most_common(12)),
             "statuses": dict(_PROVIDER_STATUSES),
             "last_request": dict(_PROVIDER_LAST),
         }
+
+
+def _record_provider_usage(data: Dict[str, Any]) -> None:
+    global _PROVIDER_INPUT_TOKENS, _PROVIDER_OUTPUT_TOKENS, _PROVIDER_TOTAL_TOKENS, _PROVIDER_CACHED_TOKENS
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return
+
+    def number(*keys: str) -> int:
+        for key in keys:
+            try:
+                value = int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value:
+                return max(0, value)
+        return 0
+
+    input_tokens = number("input_tokens", "prompt_tokens")
+    output_tokens = number("output_tokens", "completion_tokens")
+    total_tokens = number("total_tokens") or input_tokens + output_tokens
+    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+    try:
+        cached_tokens = max(0, int(details.get("cached_tokens") or 0)) if isinstance(details, dict) else 0
+    except (TypeError, ValueError):
+        cached_tokens = 0
+    with _PROVIDER_LOCK:
+        _PROVIDER_INPUT_TOKENS += input_tokens
+        _PROVIDER_OUTPUT_TOKENS += output_tokens
+        _PROVIDER_TOTAL_TOKENS += total_tokens
+        _PROVIDER_CACHED_TOKENS += cached_tokens
 
 
 def is_retryable_llm_error(exc: BaseException) -> bool:
@@ -390,7 +430,9 @@ class LLMClient:
                         or response.text.lstrip().startswith("data:")
                     ):
                         return self._chat_completion_stream_text(response.text)
-                    return self._chat_completion_text(response.json())
+                    data = response.json()
+                    _record_provider_usage(data)
+                    return self._chat_completion_text(data)
                 except (TypeError, ValueError, RuntimeError) as exc:
                     last_parse_error = exc
         if last_response is not None and last_response.is_error:
@@ -457,7 +499,9 @@ class LLMClient:
                     continue
                 response.raise_for_status()
                 try:
-                    return self._responses_text(response.json())
+                    data = response.json()
+                    _record_provider_usage(data)
+                    return self._responses_text(data)
                 except (TypeError, ValueError, RuntimeError) as exc:
                     last_parse_error = exc
         if last_response is not None and last_response.is_error:
@@ -524,6 +568,7 @@ class LLMClient:
     @classmethod
     def _chat_completion_stream_text(cls, body: str) -> str:
         parts: List[str] = []
+        usage_data: Optional[Dict[str, Any]] = None
         for line in str(body or "").splitlines():
             stripped = line.strip()
             if not stripped.startswith("data:"):
@@ -535,6 +580,8 @@ class LLMClient:
                 data = json.loads(payload)
             except (TypeError, ValueError):
                 continue
+            if isinstance(data.get("usage"), dict):
+                usage_data = data
             choices = data.get("choices") or []
             if not choices or not isinstance(choices[0], dict):
                 continue
@@ -552,6 +599,8 @@ class LLMClient:
                         parts.append(value)
         text = "".join(parts)
         if text:
+            if usage_data:
+                _record_provider_usage(usage_data)
             return text
         raise RuntimeError("Streaming chat endpoint returned no usable message text.")
 
@@ -605,6 +654,7 @@ class LLMClient:
                     response.raise_for_status()
                     try:
                         data = response.json()
+                        _record_provider_usage(data)
                         vectors = [item["embedding"] for item in data["data"]]
                         if vectors:
                             return vectors

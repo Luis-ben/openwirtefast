@@ -1,7 +1,12 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
 from backend.app.trend_adapters import parse_with_adapter
-from backend.app.trends import analyze_trend_items, compare_trend_snapshots, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items, validate_trend_url
+from backend.app.models import TrendSnapshot
+from backend.app.trends import _decode_html_response, analyze_trend_items, compare_trend_snapshots, normalized_trend_items, parse_csv_items, parse_generic_rank, parse_qidian_rank, save_snapshot, seeded_trend_items, trend_source_health, validate_trend_url
 
 
 def test_parse_csv_items():
@@ -78,6 +83,55 @@ def test_platform_adapter_extracts_structured_metadata():
     assert items[0].title == "山河问道"
     assert items[0].url == "https://www.zongheng.com/book/1"
     assert items[0].intro == "少年下山寻找旧案真相。"
+
+
+def test_decode_html_response_honors_chinese_legacy_charset():
+    html = '<html><head><meta charset="gb2312"></head><body>晋江文学城积分榜</body></html>'
+    response = httpx.Response(
+        200,
+        content=html.encode("gb18030"),
+        headers={"content-type": "text/html; charset=gb2312"},
+    )
+
+    assert "晋江文学城积分榜" in _decode_html_response(response)
+
+
+def test_trend_normalization_infers_category_and_marks_source():
+    items = normalized_trend_items(
+        [
+            {"rank": 1, "title": "山河问道", "platform": "纵横中文网"},
+            {"rank": 2, "title": "长夜行", "platform": "纵横中文网"},
+        ]
+    )
+    analysis = analyze_trend_items(items)
+
+    assert items[0].category == "仙侠"
+    assert items[0].category_source == "heuristic"
+    assert items[1].category == "男频综合"
+    assert items[1].category_source == "platform_fallback"
+    assert analysis["source_quality"]["category_rate"] == 1.0
+
+
+def test_trend_source_health_exposes_success_and_failure(monkeypatch):
+    monkeypatch.setattr(
+        "backend.app.trends.get_settings",
+        lambda: SimpleNamespace(
+            trend_poll_sources="qidian_newsign,jinjiang",
+            trend_freshness_minutes=300,
+        ),
+    )
+    now = datetime.now(timezone.utc)
+    snapshots = [
+        TrendSnapshot(source="qidian_newsign", status="ok", data_kind="live", item_count=12, captured_at=now),
+        TrendSnapshot(source="jinjiang", status="failed", data_kind="failed", item_count=0, analysis_json='{"note":"blocked"}', captured_at=now),
+    ]
+
+    health = trend_source_health(snapshots)
+
+    assert health["summary"]["configured"] == 2
+    assert health["summary"]["healthy"] == 1
+    assert health["summary"]["failing"] == 1
+    assert health["sources"][0]["source"] == "jinjiang"
 
 
 def test_compare_trend_snapshots_tracks_new_and_rank_change():

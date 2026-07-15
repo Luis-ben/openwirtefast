@@ -838,6 +838,18 @@ async def generate_draft(
     ).first()
     if not plan:
         plan = await generate_chapter_plan(session, project_id, chapter_no, user_direction)
+    last = session.exec(
+        select(Draft)
+        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+        .order_by(Draft.version.desc(), Draft.id.desc())
+    ).first()
+    last_report = None
+    if rewrite and last and last.id is not None:
+        last_report = session.exec(
+            select(QualityReport)
+            .where(QualityReport.project_id == project_id, QualityReport.draft_id == last.id)
+            .order_by(QualityReport.id.desc())
+        ).first()
     scene_cards = session.exec(
         select(SceneCard)
         .where(SceneCard.project_id == project_id, SceneCard.chapter_no == chapter_no)
@@ -895,10 +907,32 @@ async def generate_draft(
             ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=84, max_chars=5000),
             ContextSection("参考文风特征", str(style), priority=48, max_chars=2600),
             ContextSection("参考书检索证据", format_evidence_hits(retrieved, "B"), priority=30, max_chars=3600),
+            ContextSection(
+                "待修订旧稿",
+                last.content if rewrite and last else "",
+                priority=100,
+                max_chars=12000,
+                required=bool(rewrite and last),
+            ),
+            ContextSection(
+                "旧稿质检报告",
+                last_report.report_json if last_report else "",
+                priority=100,
+                max_chars=4200,
+                required=bool(rewrite and last_report),
+            ),
             ContextSection("用户补充", user_direction, priority=100, max_chars=1600, required=bool(user_direction)),
         ],
         token_budget=get_settings().writer_context_token_budget,
     )
+    rewrite_instruction = ""
+    if rewrite and last:
+        rewrite_instruction = f"""
+- 这是对现有 v{last.version} 正文的完整修订，不是另写一条不同剧情。
+- 保留旧稿已经发生的关键事件、人物选择、事实变化、伏笔动作和章末接口，只修复质检问题与用户指定问题。
+- 输出修订后的完整章节，不能只输出差异、修改说明或局部片段。
+- 未被质检指出的问题不要无故改动，禁止为了润色引入新的设定冲突。
+"""
     prompt = f"""请写第 {chapter_no} 章正文，输出 JSON：
 {{
   "title": "章节标题",
@@ -919,6 +953,7 @@ async def generate_draft(
 - 章节末尾要留下下一章推进点。
 - 引用标记只用于核对来源，不得出现在正文。
 - 事实变化时用 supersedes 指向旧事实原文；推进或回收旧伏笔时用 matches 精确引用账本文本，禁止把同一伏笔重复登记为新伏笔。
+{rewrite_instruction}
 
 按优先级和上下文预算编译后的资料：
 {compiled_context["text"]}
@@ -944,11 +979,6 @@ async def generate_draft(
             temperature=0.7,
             max_output_tokens=2600,
         )
-    last = session.exec(
-        select(Draft)
-        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
-        .order_by(Draft.version.desc())
-    ).first()
     version = (last.version + 1) if last else 1
     draft = Draft(
         project_id=project_id,
@@ -965,6 +995,8 @@ async def generate_draft(
                 "context_tokens": compiled_context.get("estimated_tokens", 0),
                 "scene_count": len(scene_cards),
                 "plan_quality": safe_json_loads(plan.quality_json, {}),
+                "rewrite": bool(rewrite and last),
+                "based_on_draft_id": last.id if rewrite and last else None,
                 "llm": llm.status(),
             }
         ),
@@ -1543,6 +1575,288 @@ async def quality_check(
     session.commit()
     session.refresh(report)
     return report
+
+
+def project_quality_debt(
+    session: Session,
+    project_id: int,
+    threshold: int = 70,
+) -> Dict[str, Any]:
+    _get_project(session, project_id)
+    threshold = max(1, min(100, int(threshold)))
+    drafts = session.exec(
+        select(Draft).where(Draft.project_id == project_id).order_by(Draft.chapter_no, Draft.version, Draft.id)
+    ).all()
+    reports = session.exec(
+        select(QualityReport).where(QualityReport.project_id == project_id).order_by(QualityReport.id)
+    ).all()
+    plans = session.exec(
+        select(ChapterPlan).where(ChapterPlan.project_id == project_id)
+    ).all()
+
+    latest_drafts: Dict[int, Draft] = {}
+    version_counts: Dict[int, int] = {}
+    for draft in drafts:
+        version_counts[draft.chapter_no] = version_counts.get(draft.chapter_no, 0) + 1
+        current = latest_drafts.get(draft.chapter_no)
+        if current is None or (draft.version, draft.id or 0) >= (current.version, current.id or 0):
+            latest_drafts[draft.chapter_no] = draft
+
+    reports_by_draft: Dict[int, QualityReport] = {}
+    for report in reports:
+        if report.draft_id is not None:
+            reports_by_draft[report.draft_id] = report
+    plan_status = {plan.chapter_no: plan.status for plan in plans}
+
+    items: List[Dict[str, Any]] = []
+    scores: List[int] = []
+    passing = 0
+    for chapter_no in sorted(latest_drafts):
+        draft = latest_drafts[chapter_no]
+        report = reports_by_draft.get(int(draft.id or 0))
+        report_data = safe_json_loads(report.report_json, {}) if report else {}
+        score = int(report.score) if report else 0
+        if report:
+            scores.append(score)
+        status = plan_status.get(chapter_no, "")
+        has_debt = report is None or score < threshold or status == "needs_revision"
+        if not has_debt:
+            passing += 1
+            continue
+        severity = "critical" if report is None or score < max(50, threshold - 15) else "warning"
+        items.append(
+            {
+                "chapter_no": chapter_no,
+                "draft_id": draft.id,
+                "version": draft.version,
+                "version_count": version_counts.get(chapter_no, 1),
+                "title": draft.title,
+                "word_count": draft.word_count,
+                "score": score if report else None,
+                "status": status or "untracked",
+                "severity": severity,
+                "quality_mode": report_data.get("quality_mode", "unknown"),
+                "issues": [str(item) for item in report_data.get("issues", []) if str(item).strip()][:8],
+                "suggestions": [str(item) for item in report_data.get("suggestions", []) if str(item).strip()][:8],
+            }
+        )
+
+    items.sort(key=lambda item: (0 if item["severity"] == "critical" else 1, item["score"] or 0, item["chapter_no"]))
+    return {
+        "project_id": project_id,
+        "threshold": threshold,
+        "summary": {
+            "chapter_count": len(latest_drafts),
+            "passing_count": passing,
+            "debt_count": len(items),
+            "critical_count": sum(item["severity"] == "critical" for item in items),
+            "unscored_count": sum(item["score"] is None for item in items),
+            "average_score": round(sum(scores) / len(scores), 1) if scores else 0,
+        },
+        "items": items,
+    }
+
+
+def _latest_quality_report_for_draft(
+    session: Session,
+    project_id: int,
+    draft_id: Optional[int],
+) -> Optional[QualityReport]:
+    if draft_id is None:
+        return None
+    return session.exec(
+        select(QualityReport)
+        .where(QualityReport.project_id == project_id, QualityReport.draft_id == draft_id)
+        .order_by(QualityReport.id.desc())
+    ).first()
+
+
+def _draft_result_payload(draft: Draft, report: Optional[QualityReport]) -> Dict[str, Any]:
+    return {
+        "draft": {
+            "id": draft.id,
+            "project_id": draft.project_id,
+            "chapter_no": draft.chapter_no,
+            "title": draft.title,
+            "summary": draft.summary,
+            "word_count": draft.word_count,
+            "version": draft.version,
+            "generation": safe_json_loads(draft.generation_json, {}),
+        },
+        "report": (
+            {
+                "id": report.id,
+                "draft_id": report.draft_id,
+                "score": report.score,
+                "report": safe_json_loads(report.report_json, {}),
+            }
+            if report
+            else None
+        ),
+    }
+
+
+async def restore_draft_version(
+    session: Session,
+    project_id: int,
+    chapter_no: int,
+    source_draft_id: int,
+) -> Dict[str, Any]:
+    project = _get_project(session, project_id)
+    source = session.get(Draft, source_draft_id)
+    if not source or source.project_id != project_id or source.chapter_no != chapter_no:
+        raise ValueError("Draft version not found for this project chapter.")
+    latest = session.exec(
+        select(Draft)
+        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+        .order_by(Draft.version.desc(), Draft.id.desc())
+    ).first()
+    restored = Draft(
+        project_id=project_id,
+        chapter_no=chapter_no,
+        title=source.title,
+        content=source.content,
+        summary=source.summary,
+        word_count=source.word_count,
+        version=(latest.version + 1) if latest else 1,
+        generation_json=json_dumps(
+            {
+                "pipeline": "draft-version-restore-v1",
+                "restored_from_draft_id": source.id,
+                "restored_from_version": source.version,
+            }
+        ),
+    )
+    extraction_data = await _extract_draft_memory_data(session, project, restored)
+    quality_data = await _quality_check_data(session, project, restored)
+    restored = _persist_complete_draft(
+        session,
+        draft=restored,
+        extraction_data=extraction_data,
+        quality_data=quality_data,
+        replace_chapter=latest is not None,
+    )
+    report = _latest_quality_report_for_draft(session, project_id, restored.id)
+    result = _draft_result_payload(restored, report)
+    result.update(
+        {
+            "project_id": project_id,
+            "chapter_no": chapter_no,
+            "restored_from_draft_id": source.id,
+            "restored_from_version": source.version,
+        }
+    )
+    return result
+
+
+async def revise_chapter(
+    session: Session,
+    project_id: int,
+    chapter_no: int,
+    *,
+    target_score: int = 78,
+    max_rounds: int = 1,
+    user_direction: str = "",
+    force: bool = False,
+) -> Dict[str, Any]:
+    _get_project(session, project_id)
+    target_score = max(50, min(95, int(target_score)))
+    max_rounds = max(1, min(3, int(max_rounds)))
+    current = session.exec(
+        select(Draft)
+        .where(Draft.project_id == project_id, Draft.chapter_no == chapter_no)
+        .order_by(Draft.version.desc(), Draft.id.desc())
+    ).first()
+    if not current:
+        raise ValueError("Draft not found for this project chapter.")
+    current_report = _latest_quality_report_for_draft(session, project_id, current.id)
+    if current_report is None:
+        current_report = await quality_check(session, project_id, chapter_no, int(current.id or 0))
+
+    initial_draft = current
+    initial_score = int(current_report.score)
+    history: List[Dict[str, Any]] = []
+    if initial_score >= target_score and not force:
+        result = _draft_result_payload(current, current_report)
+        result.update(
+            {
+                "project_id": project_id,
+                "chapter_no": chapter_no,
+                "initial_score": initial_score,
+                "final_score": initial_score,
+                "target_score": target_score,
+                "target_reached": True,
+                "rounds": history,
+                "skipped": "already_passed",
+            }
+        )
+        return result
+
+    best_draft = current
+    best_report = current_report
+    for round_no in range(1, max_rounds + 1):
+        report_data = safe_json_loads(current_report.report_json, {})
+        issues = [str(item) for item in report_data.get("issues", []) if str(item).strip()]
+        suggestions = [str(item) for item in report_data.get("suggestions", []) if str(item).strip()]
+        revision_direction = "\n".join(
+            item
+            for item in [
+                f"质量修订第 {round_no}/{max_rounds} 轮，目标分 {target_score}。",
+                "必须保留旧稿已经发生的剧情事实与章末接口，只修改存在问题的表达和执行。",
+                "待修问题：" + "；".join(issues[:8]) if issues else "",
+                "修改建议：" + "；".join(suggestions[:8]) if suggestions else "",
+                user_direction.strip(),
+            ]
+            if item
+        )
+        revised = await generate_draft(
+            session,
+            project_id,
+            chapter_no,
+            rewrite=True,
+            user_direction=revision_direction,
+        )
+        revised_report = _latest_quality_report_for_draft(session, project_id, revised.id)
+        revised_score = int(revised_report.score) if revised_report else 0
+        history.append(
+            {
+                "round": round_no,
+                "draft_id": revised.id,
+                "version": revised.version,
+                "score": revised_score,
+                "previous_score": int(current_report.score),
+            }
+        )
+        current = revised
+        current_report = revised_report or current_report
+        if revised_report and revised_score > int(best_report.score):
+            best_draft = revised
+            best_report = revised_report
+        if revised_score >= target_score:
+            break
+
+    rolled_back = False
+    if current.id != best_draft.id and int(current_report.score) < int(best_report.score):
+        restored = await restore_draft_version(session, project_id, chapter_no, int(best_draft.id or 0))
+        current = session.get(Draft, int(restored["draft"]["id"])) or best_draft
+        current_report = _latest_quality_report_for_draft(session, project_id, current.id) or best_report
+        rolled_back = True
+
+    result = _draft_result_payload(current, current_report)
+    result.update(
+        {
+            "project_id": project_id,
+            "chapter_no": chapter_no,
+            "initial_draft_id": initial_draft.id,
+            "initial_score": initial_score,
+            "final_score": int(current_report.score),
+            "target_score": target_score,
+            "target_reached": int(current_report.score) >= target_score,
+            "rounds": history,
+            "rolled_back_after_regression": rolled_back,
+        }
+    )
+    return result
 
 
 async def continuity_audit(session: Session, project_id: int) -> Dict[str, Any]:
