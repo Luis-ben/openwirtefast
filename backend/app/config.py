@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     book_analysis_chunk_chars: int = 3200
     book_analysis_arc_chapters: int = 12
     book_analysis_parallel_chunks: int = 2
+    book_analysis_max_attempts: int = 10000
     embedding_backend: str = "auto"
     embedding_model_path: str = "BAAI/bge-m3"
     trend_dynamic_enabled: bool = True

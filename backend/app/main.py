@@ -505,7 +505,7 @@ async def analyze_book_endpoint(
     job_id = await create_durable_job(
         "book_analysis",
         {"book_id": book_id, "mode": mode, "depth": depth},
-        max_attempts=2,
+        max_attempts=max(1, get_settings().book_analysis_max_attempts),
     )
     return get_job_read(job_id)
 
