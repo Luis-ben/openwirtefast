@@ -1020,6 +1020,7 @@ function ApiSettingsPanel({
   const [reasoningEffort, setReasoningEffort] = useState("");
   const [requestTimeout, setRequestTimeout] = useState("240");
   const [maxOutputTokens, setMaxOutputTokens] = useState("4096");
+  const [maxConcurrency, setMaxConcurrency] = useState("1");
   const [apiKey, setApiKey] = useState("");
   const [chatModel, setChatModel] = useState("");
   const [embeddingModel, setEmbeddingModel] = useState("");
@@ -1045,6 +1046,7 @@ function ApiSettingsPanel({
     setReasoningEffort(next.llm_reasoning_effort || "");
     setRequestTimeout(String(next.llm_request_timeout_seconds || 240));
     setMaxOutputTokens(String(next.llm_max_output_tokens || 4096));
+    setMaxConcurrency(String(next.llm_max_concurrency || 1));
     setChatModel(next.chat_model);
     setEmbeddingModel(next.embedding_model);
     setEmbeddingBackend(next.embedding_backend || "auto");
@@ -1100,6 +1102,7 @@ function ApiSettingsPanel({
         llm_reasoning_effort: reasoningEffort,
         llm_request_timeout_seconds: Math.max(30, Number(requestTimeout) || 240),
         llm_max_output_tokens: Math.max(256, Number(maxOutputTokens) || 4096),
+        llm_max_concurrency: Math.max(1, Math.min(16, Number(maxConcurrency) || 1)),
         openai_api_key: apiKey.trim(),
         chat_model: chatModel.trim(),
         embedding_model: embeddingModel.trim(),
@@ -1291,6 +1294,7 @@ function ApiSettingsPanel({
           </label>
           <FormInput label="请求超时（秒）" value={requestTimeout} onChange={setRequestTimeout} />
           <FormInput label="单轮最大输出 Token" value={maxOutputTokens} onChange={setMaxOutputTokens} />
+          <FormInput label="API 并发请求数" value={maxConcurrency} onChange={setMaxConcurrency} />
           <FormInput label="Chat Model" value={chatModel} onChange={setChatModel} />
           <FormInput label="Embedding Model" value={embeddingModel} onChange={setEmbeddingModel} />
           <label className="field">

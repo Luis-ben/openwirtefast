@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     writer_ai_quality_check: bool = True
     llm_request_timeout_seconds: int = 240
     llm_max_output_tokens: int = 4096
+    llm_max_concurrency: int = 1
     llm_reasoning_effort: str = ""
     llm_json_mode: str = "auto"
     data_dir: Path = Path("./data")
@@ -84,6 +85,7 @@ LLM_ENV_KEYS = {
     "chat_model": "CHAT_MODEL",
     "llm_request_timeout_seconds": "LLM_REQUEST_TIMEOUT_SECONDS",
     "llm_max_output_tokens": "LLM_MAX_OUTPUT_TOKENS",
+    "llm_max_concurrency": "LLM_MAX_CONCURRENCY",
     "llm_reasoning_effort": "LLM_REASONING_EFFORT",
     "llm_json_mode": "LLM_JSON_MODE",
     "embedding_model": "EMBEDDING_MODEL",
@@ -112,6 +114,7 @@ def llm_settings_payload() -> Dict[str, object]:
         "chat_model": settings.chat_model,
         "llm_request_timeout_seconds": settings.llm_request_timeout_seconds,
         "llm_max_output_tokens": settings.llm_max_output_tokens,
+        "llm_max_concurrency": settings.llm_max_concurrency,
         "llm_reasoning_effort": settings.llm_reasoning_effort,
         "llm_json_mode": settings.llm_json_mode,
         "embedding_model": settings.embedding_model,
@@ -133,6 +136,7 @@ def update_llm_settings(
     chat_model: Optional[str] = None,
     llm_request_timeout_seconds: Optional[int] = None,
     llm_max_output_tokens: Optional[int] = None,
+    llm_max_concurrency: Optional[int] = None,
     llm_reasoning_effort: Optional[str] = None,
     llm_json_mode: Optional[str] = None,
     embedding_model: Optional[str] = None,
@@ -159,6 +163,8 @@ def update_llm_settings(
         values[LLM_ENV_KEYS["llm_request_timeout_seconds"]] = str(max(30, min(1800, int(llm_request_timeout_seconds))))
     if llm_max_output_tokens is not None:
         values[LLM_ENV_KEYS["llm_max_output_tokens"]] = str(max(256, min(32768, int(llm_max_output_tokens))))
+    if llm_max_concurrency is not None:
+        values[LLM_ENV_KEYS["llm_max_concurrency"]] = str(max(1, min(16, int(llm_max_concurrency))))
     if llm_reasoning_effort is not None:
         normalized_effort = llm_reasoning_effort.strip().lower()
         values[LLM_ENV_KEYS["llm_reasoning_effort"]] = normalized_effort if normalized_effort in {"", "minimal", "low", "medium", "high"} else ""
@@ -197,6 +203,7 @@ def update_llm_settings(
             "chat_model": settings.chat_model,
             "llm_request_timeout_seconds": settings.llm_request_timeout_seconds,
             "llm_max_output_tokens": settings.llm_max_output_tokens,
+            "llm_max_concurrency": settings.llm_max_concurrency,
             "llm_reasoning_effort": settings.llm_reasoning_effort,
             "llm_json_mode": settings.llm_json_mode,
             "embedding_model": settings.embedding_model,
@@ -245,6 +252,7 @@ def _write_env_values(path: Path, values: Dict[str, str]) -> None:
         "CHAT_MODEL",
         "LLM_REQUEST_TIMEOUT_SECONDS",
         "LLM_MAX_OUTPUT_TOKENS",
+        "LLM_MAX_CONCURRENCY",
         "LLM_REASONING_EFFORT",
         "LLM_JSON_MODE",
         "EMBEDDING_MODEL",

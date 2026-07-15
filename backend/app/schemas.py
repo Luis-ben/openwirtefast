@@ -158,6 +158,7 @@ class LlmSettingsUpdate(BaseModel):
     chat_model: str = ""
     llm_request_timeout_seconds: int = Field(default=240, ge=30, le=1800)
     llm_max_output_tokens: int = Field(default=4096, ge=256, le=32768)
+    llm_max_concurrency: int = Field(default=1, ge=1, le=16)
     llm_reasoning_effort: str = ""
     llm_json_mode: str = "auto"
     embedding_model: str = ""

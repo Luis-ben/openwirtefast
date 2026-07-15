@@ -522,6 +522,7 @@ export type LlmStatus = {
   semantic_embeddings?: boolean;
   llm_request_timeout_seconds?: number;
   llm_max_output_tokens?: number;
+  llm_max_concurrency?: number;
   llm_reasoning_effort?: string;
   ok?: boolean;
   message?: string;
@@ -584,6 +585,7 @@ export type LlmSettings = {
   chat_model: string;
   llm_request_timeout_seconds: number;
   llm_max_output_tokens: number;
+  llm_max_concurrency: number;
   llm_reasoning_effort: string;
   llm_json_mode: string;
   embedding_model: string;
@@ -604,6 +606,7 @@ export type LlmSettingsUpdate = {
   chat_model: string;
   llm_request_timeout_seconds: number;
   llm_max_output_tokens: number;
+  llm_max_concurrency: number;
   llm_reasoning_effort: string;
   llm_json_mode: string;
   embedding_model: string;

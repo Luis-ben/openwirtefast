@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 
+import httpx
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -14,6 +15,7 @@ from backend.app.analyzer import (
     heuristic_chunk_analysis,
     normalize_chapter_card,
     persist_extractions,
+    repair_analysis_resilient,
     single_chunk_chapter_card,
 )
 from backend.app.models import (
@@ -42,6 +44,96 @@ def test_gpt5_family_uses_long_context_budget():
         settings = Settings()
 
     assert detect_model_context_window(Client()) == 400000
+
+
+@pytest.mark.asyncio
+async def test_analysis_repair_transport_failure_keeps_best_available_card():
+    request = httpx.Request("POST", "https://relay.example/v1/responses")
+    response = httpx.Response(524, request=request)
+
+    class FailingRepairLLM:
+        async def chat_json(self, *_args, **_kwargs):
+            raise httpx.HTTPStatusError("gateway timeout", request=request, response=response)
+
+    original = {"summary": "模型已读到本章主线，但字段还不完整。"}
+    quality = analyzer.analysis_quality_check(original, ["summary", "story", "worldbuilding"])
+
+    repaired, repaired_quality = await repair_analysis_resilient(
+        FailingRepairLLM(),
+        original,
+        quality,
+        "原始精读任务",
+        {"summary": "本地兜底"},
+        ["summary", "story", "worldbuilding"],
+    )
+
+    assert repaired == original
+    assert repaired_quality["ok"] is False
+    assert repaired_quality["repair_status"] == "deferred"
+    assert repaired_quality["repair_attempts"] == 1
+    assert "524" in repaired_quality["repair_error"]
+
+
+@pytest.mark.asyncio
+async def test_analysis_repair_does_not_complete_local_fallback_on_transport_failure():
+    request = httpx.Request("POST", "https://relay.example/v1/responses")
+    response = httpx.Response(524, request=request)
+
+    class FailingRepairLLM:
+        async def chat_json(self, *_args, **_kwargs):
+            raise httpx.HTTPStatusError("gateway timeout", request=request, response=response)
+
+    fallback = {"summary": "待分析章节", "story": "待模型精读确认", "worldbuilding": "待模型精读确认"}
+    quality = analyzer.analysis_quality_check(fallback, ["summary", "story", "worldbuilding"])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await repair_analysis_resilient(
+            FailingRepairLLM(),
+            {**fallback, "_rendered_summary": "检查点元数据"},
+            quality,
+            "原始精读任务",
+            fallback,
+            ["summary", "story", "worldbuilding"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_analysis_repair_parse_fallback_cannot_overwrite_api_draft():
+    original = {"summary": "模型已经识别到具体事件，但字段不完整。"}
+    fallback = {"summary": "待分析章节", "story": "待模型精读确认", "worldbuilding": "待模型精读确认"}
+
+    class ParseFallbackLLM:
+        async def chat_json(self, *_args, **_kwargs):
+            return fallback
+
+    quality = analyzer.analysis_quality_check(original, ["summary", "story", "worldbuilding"])
+    repaired, repaired_quality = await repair_analysis_resilient(
+        ParseFallbackLLM(),
+        original,
+        quality,
+        "原始精读任务",
+        fallback,
+        ["summary", "story", "worldbuilding"],
+    )
+
+    assert repaired == original
+    assert repaired_quality["repair_status"] == "deferred"
+    assert "保留模型初稿" in repaired_quality["repair_error"]
+
+
+def test_analysis_quality_rejects_placeholder_only_fallback():
+    quality = analyzer.analysis_quality_check(
+        {
+            "summary": "待分析章节",
+            "story": "待模型精读确认",
+            "worldbuilding": "待模型精读确认",
+            "evidence": ["待模型确认"],
+        },
+        ["summary", "story", "worldbuilding"],
+    )
+
+    assert quality["ok"] is False
+    assert "模型占位内容过多" in quality["issues"]
 
 
 def test_project_character_state_tracks_latest_chapter():

@@ -1,7 +1,17 @@
+import asyncio
+
 import httpx
 import pytest
 
-from backend.app.llm import ENDPOINT_FALLBACK_STATUSES, LLMClient, _record_provider_usage, is_retryable_llm_error, provider_metrics_snapshot
+from backend.app import jobs
+from backend.app.llm import (
+    ENDPOINT_FALLBACK_STATUSES,
+    LLMClient,
+    _limit_provider_requests,
+    _record_provider_usage,
+    is_retryable_llm_error,
+    provider_metrics_snapshot,
+)
 from backend.app.schemas import QualityCheckSchema
 
 
@@ -25,6 +35,21 @@ async def test_chat_json_demo_mode_returns_task_fallback():
     client = LLMClient()
     fallback = {"summary": "本地结构化结果", "characters": [{"name": "李珣"}]}
 
+    result = await client.chat_json("system", "user", fallback=fallback)
+
+    assert result == fallback
+
+
+@pytest.mark.asyncio
+async def test_chat_json_rejects_non_object_json(monkeypatch):
+    client = LLMClient()
+    client.settings.openai_api_key = "test-secret"
+    fallback = {"summary": "结构化兜底"}
+
+    async def fake_chat(*_args, **_kwargs):
+        return '[{"summary":"数组不是对象"}]'
+
+    monkeypatch.setattr(client, "chat", fake_chat)
     result = await client.chat_json("system", "user", fallback=fallback)
 
     assert result == fallback
@@ -186,3 +211,43 @@ async def test_auto_wire_falls_back_to_responses_on_relay_424(monkeypatch):
     monkeypatch.setattr(client, "_post_responses", working_responses)
 
     assert await client.chat("system", "user") == "OK from responses"
+
+
+@pytest.mark.asyncio
+async def test_provider_request_gate_serializes_unstable_relay_calls():
+    client = LLMClient()
+    client.settings.llm_max_concurrency = 1
+    active = 0
+    peak = 0
+
+    @_limit_provider_requests
+    async def operation():
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+
+    await asyncio.gather(operation(), operation(), operation())
+
+    assert peak == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_request_gate_rechecks_job_cancellation(monkeypatch):
+    called = False
+
+    def cancelled():
+        raise jobs.JobCancelled("cancelled while waiting")
+
+    monkeypatch.setattr(jobs, "ensure_current_job_active", cancelled)
+
+    @_limit_provider_requests
+    async def operation():
+        nonlocal called
+        called = True
+
+    with pytest.raises(jobs.JobCancelled):
+        await operation()
+
+    assert called is False

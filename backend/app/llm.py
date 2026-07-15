@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -5,9 +6,11 @@ import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -53,6 +56,30 @@ _PROVIDER_CACHED_TOKENS = 0
 _PROVIDER_ENDPOINTS: Counter[str] = Counter()
 _PROVIDER_STATUSES: Counter[str] = Counter()
 _PROVIDER_LAST: Dict[str, Any] = {}
+_PROVIDER_GATES: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _provider_request_gate() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(get_settings().llm_max_concurrency or 1))
+    current = _PROVIDER_GATES.get(loop)
+    if current is None or current[0] != limit:
+        current = (limit, asyncio.Semaphore(limit))
+        _PROVIDER_GATES[loop] = current
+    return current[1]
+
+
+def _limit_provider_requests(func):
+    @wraps(func)
+    async def wrapped(*args, **kwargs):
+        async with _provider_request_gate():
+            # A job can be cancelled while it waits behind another long relay call.
+            from .jobs import ensure_current_job_active
+
+            ensure_current_job_active()
+            return await func(*args, **kwargs)
+
+    return wrapped
 
 
 async def _provider_request_hook(request: httpx.Request) -> None:
@@ -221,7 +248,7 @@ class LLMClient:
         self._analysis_calls["api"] += 1
         marker = object()
         parsed = safe_json_loads(content, marker)
-        if parsed is marker:
+        if parsed is marker or not isinstance(parsed, dict):
             self._analysis_calls["parse_fallback"] += 1
             self._analysis_calls["fallback"] += 1
             return fallback
@@ -358,6 +385,7 @@ class LLMClient:
             "chat_model": self.settings.chat_model,
             "llm_request_timeout_seconds": self.settings.llm_request_timeout_seconds,
             "llm_max_output_tokens": self.settings.llm_max_output_tokens,
+            "llm_max_concurrency": self.settings.llm_max_concurrency,
             "llm_reasoning_effort": self.settings.llm_reasoning_effort,
             "embedding_model": self.settings.embedding_model,
             "allow_fake_llm": self.settings.allow_fake_llm,
@@ -390,6 +418,7 @@ class LLMClient:
         retry=retry_if_exception(is_retryable_llm_error),
         reraise=True,
     )
+    @_limit_provider_requests
     async def _post_chat(self, payload: Dict[str, Any]) -> str:
         headers = self._auth_headers()
         last_response: Optional[httpx.Response] = None
@@ -447,6 +476,7 @@ class LLMClient:
         retry=retry_if_exception(is_retryable_llm_error),
         reraise=True,
     )
+    @_limit_provider_requests
     async def _post_responses(
         self,
         system: str,

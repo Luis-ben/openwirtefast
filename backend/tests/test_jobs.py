@@ -121,6 +121,17 @@ def test_recovery_only_requeues_stale_owned_jobs(monkeypatch):
                 heartbeat_at=now - timedelta(minutes=30),
             )
         )
+        session.add(
+            Job(
+                id="cancel-requested",
+                job_type="resume",
+                status="running",
+                payload_json='{"ok": true}',
+                worker_id="worker-c",
+                heartbeat_at=now - timedelta(minutes=1),
+                cancel_requested=True,
+            )
+        )
         session.add(Job(id="unknown", job_type="removed_handler", status="queued", payload_json='{"ok": true}'))
         session.commit()
 
@@ -129,11 +140,14 @@ def test_recovery_only_requeues_stale_owned_jobs(monkeypatch):
     with Session(engine) as session:
         fresh = session.get(Job, "fresh")
         stale = session.get(Job, "stale")
+        cancelled = session.get(Job, "cancel-requested")
         unknown = session.get(Job, "unknown")
         assert fresh.status == "running"
         assert fresh.worker_id == "worker-a"
         assert stale.status == "queued"
         assert stale.worker_id == ""
+        assert cancelled.status == "cancelled"
+        assert cancelled.worker_id == ""
         assert unknown.status == "interrupted"
 
 

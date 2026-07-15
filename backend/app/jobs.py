@@ -2,6 +2,7 @@ import asyncio
 import os
 import time
 import traceback
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional
 from uuid import uuid4
@@ -30,6 +31,7 @@ _HANDLERS: Dict[str, JobHandler] = {}
 _CLAIM_LOCK: Optional[asyncio.Lock] = None
 _WAKE_EVENT: Optional[asyncio.Event] = None
 _STOP_EVENT: Optional[asyncio.Event] = None
+_CURRENT_JOB_ID: ContextVar[str] = ContextVar("booker_current_job_id", default="")
 
 
 def register_job_handler(job_type: str, handler: JobHandler) -> None:
@@ -211,7 +213,11 @@ async def _execute_durable_job(job_id: str, worker_id: str) -> None:
         return
     try:
         ensure_job_active(job_id)
-        result = await _await_with_job_heartbeat(job_id, worker_id, handler(job_id, payload))
+        context_token = _CURRENT_JOB_ID.set(job_id)
+        try:
+            result = await _await_with_job_heartbeat(job_id, worker_id, handler(job_id, payload))
+        finally:
+            _CURRENT_JOB_ID.reset(context_token)
         ensure_job_active(job_id)
         update_job(
             job_id,
@@ -325,6 +331,12 @@ def ensure_job_active(job_id: str) -> None:
             raise JobCancelled("Job cancellation requested.")
 
 
+def ensure_current_job_active() -> None:
+    job_id = _CURRENT_JOB_ID.get()
+    if job_id:
+        ensure_job_active(job_id)
+
+
 def get_job_checkpoint(job_id: str) -> Dict[str, Any]:
     with session_scope() as session:
         job = session.get(Job, job_id)
@@ -385,6 +397,14 @@ def _recover_interrupted_jobs() -> None:
 
         running = session.exec(select(Job).where(Job.status == "running")).all()
         for job in running:
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.message = "任务已取消，可从检查点恢复"
+                job.worker_id = ""
+                job.heartbeat_at = now
+                job.updated_at = now
+                session.add(job)
+                continue
             if not _heartbeat_is_stale(job.heartbeat_at, now, stale_after):
                 continue
             has_payload = bool(safe_json_loads(job.payload_json, {}))

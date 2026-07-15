@@ -980,6 +980,15 @@ async def analyze_book_deep_layered(
     run: AnalysisRun,
 ) -> Dict[str, Any]:
     progress_cb(10, "百万字深拆：章节精读启动...")
+    chapter_required_keys = [
+        "summary",
+        "story",
+        "protagonist_emotion",
+        "worldbuilding",
+        "golden_finger",
+        "author_style",
+        "reusable_skill",
+    ]
     chapter_cards: List[Dict[str, Any]] = []
     all_chunks: List[Chunk] = []
     total = max(1, len(chapters))
@@ -992,28 +1001,50 @@ async def analyze_book_deep_layered(
 
     for idx, chapter in enumerate(chapters):
         previous_context = "\n".join(_first_line(item.get("summary", "")) for item in chapter_cards[-3:])
+        chapter_fallback = heuristic_deep_chapter(chapter)
+        chapter_prompt = build_deep_chapter_prompt(
+            chapter,
+            build_deep_chapter_source(chapter.content or "", plan),
+            previous_context,
+            extract_heuristic_hints(chapter.content or "", limit=24),
+        )
         existing_record = existing_chapters.get(chapter.chapter_index)
         existing_data = safe_json_loads(existing_record.raw_json, {}) if existing_record else {}
         if isinstance(existing_data, dict) and existing_data.get("summary"):
             data = existing_data
             quality = safe_json_loads(existing_record.quality_json, {})
             if not isinstance(quality, dict) or "ok" not in quality:
-                quality = analysis_quality_check(
-                    data,
-                    ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
-                )
+                quality = analysis_quality_check(data, chapter_required_keys)
         else:
             data = await analyze_deep_chapter(llm, chapter, plan, previous_context)
-            quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
-            if not quality["ok"]:
-                data = await repair_analysis_once(
-                    llm,
-                    data,
-                    quality,
-                    build_deep_chapter_prompt(chapter, build_deep_chapter_source(chapter.content or "", plan), previous_context, extract_heuristic_hints(chapter.content or "", limit=24)),
-                    heuristic_deep_chapter(chapter),
-                )
-                quality = analysis_quality_check(data, ["summary", "story", "protagonist_emotion", "worldbuilding", "golden_finger", "author_style", "reusable_skill"])
+            quality = analysis_quality_check(data, chapter_required_keys)
+
+        if not quality["ok"] and quality.get("repair_status") not in {"repaired", "deferred"}:
+            pending_quality = dict(quality)
+            pending_quality.update(
+                {
+                    "repair_status": "pending",
+                    "repair_attempts": int(quality.get("repair_attempts", 0) or 0),
+                }
+            )
+            upsert_chapter_analysis_record(
+                session,
+                run.id,
+                book.id,
+                chapter,
+                data,
+                pending_quality,
+                rendered_summary=format_deep_chapter_summary(chapter, data),
+            )
+            session.commit()
+            data, quality = await repair_analysis_resilient(
+                llm,
+                data,
+                pending_quality,
+                chapter_prompt,
+                chapter_fallback,
+                chapter_required_keys,
+            )
 
         rendered_summary = format_deep_chapter_summary(chapter, data)
         chapter.word_count = count_cjk_words(chapter.content or "")
@@ -1099,15 +1130,12 @@ async def analyze_book_deep_layered(
         ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
     )
     if not report_quality["ok"]:
-        report = await repair_analysis_once(
+        report, report_quality = await repair_analysis_resilient(
             llm,
             report,
             report_quality,
             build_deep_book_report_prompt(book.title, story_units, volumes, code_stats, plan),
             heuristic_deep_book_report(book.title, chapter_cards, story_units, volumes, plan),
-        )
-        report_quality = analysis_quality_check(
-            report,
             ["summary", "story_overview", "protagonist_emotional_story", "worldbuilding", "golden_finger", "author_style", "reusable_skill"],
         )
     run.result_json = json_dumps({"deep_report_raw": report})
@@ -1244,8 +1272,14 @@ async def synthesize_story_units(
             data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
             quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
             if not quality["ok"]:
-                data = await repair_analysis_once(llm, data, quality, prompt, fallback)
-                quality = analysis_quality_check(data, ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"])
+                data, quality = await repair_analysis_resilient(
+                    llm,
+                    data,
+                    quality,
+                    prompt,
+                    fallback,
+                    ["summary", "story_goal", "protagonist_emotion", "worldbuilding", "golden_finger", "reusable_skill"],
+                )
         data["chapter_start"] = to_int(data.get("chapter_start"), start)
         data["chapter_end"] = to_int(data.get("chapter_end"), end)
         if record is None:
@@ -1315,8 +1349,14 @@ async def synthesize_volume_analyses(
             data = await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
             quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
             if not quality["ok"]:
-                data = await repair_analysis_once(llm, data, quality, prompt, fallback)
-                quality = analysis_quality_check(data, ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"])
+                data, quality = await repair_analysis_resilient(
+                    llm,
+                    data,
+                    quality,
+                    prompt,
+                    fallback,
+                    ["summary", "protagonist_arc", "world_arc", "golden_finger_arc", "reusable_skill"],
+                )
         if record is None:
             record = VolumeAnalysis(
                 book_id=book_id,
@@ -1535,14 +1575,17 @@ def analysis_quality_check(data: Dict[str, Any], required_keys: List[str]) -> Di
     text = json_dumps(data)
     vague = ["相关", "一定程度", "比较", "可能", "有所体现", "待模型判断"]
     vague_hits = sum(text.count(item) for item in vague)
+    placeholder_hits = sum(text.count(item) for item in ["待模型", "待分析", "兜底分析", "兜底小故事", "兜底分卷"])
     if len(text) < 260:
         issues.append("分析过短")
     if vague_hits >= 8:
         issues.append("空泛词过多")
+    if placeholder_hits >= 2:
+        issues.append("模型占位内容过多")
     evidence = data.get("evidence") or data.get("facts") or data.get("clue_ledger")
     if not evidence:
         issues.append("缺少证据或事实支撑")
-    score = max(0, 100 - len(issues) * 18 - vague_hits * 2)
+    score = max(0, 100 - len(issues) * 18 - vague_hits * 2 - min(30, placeholder_hits * 6))
     return {"ok": score >= 70 and len(issues) <= 1, "score": score, "issues": issues}
 
 
@@ -1559,6 +1602,72 @@ async def repair_analysis_once(
 原任务：{_trim(original_prompt, 12000)}
 要求：补齐缺失字段，减少空泛词，必须写清故事、主角情感、世界观、金手指、文风、skill。"""
     return await llm.chat_json(SYSTEM_ANALYST, prompt, fallback=fallback, temperature=0.2)
+
+
+async def repair_analysis_resilient(
+    llm: LLMClient,
+    data: Dict[str, Any],
+    quality: Dict[str, Any],
+    original_prompt: str,
+    fallback: Dict[str, Any],
+    required_keys: List[str],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    attempts = int(quality.get("repair_attempts", 0) or 0) + 1
+    try:
+        repaired = await repair_analysis_once(llm, data, quality, original_prompt, fallback)
+    except (httpx.HTTPError, RetryError) as exc:
+        if _same_analysis_payload(data, fallback):
+            raise
+        error_text = str(exc)
+        if isinstance(exc, httpx.HTTPStatusError):
+            error_text = f"HTTP {exc.response.status_code}: {error_text}"
+        deferred = dict(quality)
+        deferred.update(
+            {
+                "repair_status": "deferred",
+                "repair_attempts": attempts,
+                "repair_error": _trim(error_text, 500),
+            }
+        )
+        return data, deferred
+
+    if _same_analysis_payload(repaired, fallback):
+        deferred = dict(quality)
+        deferred.update(
+            {
+                "repair_status": "deferred",
+                "repair_attempts": attempts,
+                "repair_error": "修复响应无法解析，已保留模型初稿。",
+            }
+        )
+        return data, deferred
+
+    repaired_quality = analysis_quality_check(repaired, required_keys)
+    original_score = int(quality.get("score", 0) or 0)
+    if int(repaired_quality.get("score", 0) or 0) < original_score:
+        deferred = dict(quality)
+        deferred.update(
+            {
+                "repair_status": "deferred",
+                "repair_attempts": attempts,
+                "repair_error": "修复稿质量分倒退，已保留模型初稿。",
+            }
+        )
+        return data, deferred
+    repaired_quality.update(
+        {
+            "repair_status": "repaired" if repaired_quality["ok"] else "deferred",
+            "repair_attempts": attempts,
+        }
+    )
+    return repaired, repaired_quality
+
+
+def _same_analysis_payload(data: Any, fallback: Dict[str, Any]) -> bool:
+    if not isinstance(data, dict):
+        return False
+    comparable = {key: value for key, value in data.items() if not str(key).startswith("_")}
+    return comparable == fallback
 
 
 def persist_editorial_ledgers(

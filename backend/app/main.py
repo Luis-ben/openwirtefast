@@ -196,6 +196,7 @@ def save_llm_settings(payload: LlmSettingsUpdate) -> dict:
         chat_model=payload.chat_model,
         llm_request_timeout_seconds=payload.llm_request_timeout_seconds,
         llm_max_output_tokens=payload.llm_max_output_tokens,
+        llm_max_concurrency=payload.llm_max_concurrency,
         llm_reasoning_effort=payload.llm_reasoning_effort,
         llm_json_mode=payload.llm_json_mode,
         embedding_model=payload.embedding_model,
