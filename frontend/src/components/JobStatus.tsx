@@ -114,7 +114,7 @@ export function JobBanner({ job, onCancel, onRetry }: { job: Job; onCancel: () =
   );
 }
 
-function jobTypeLabel(value: string) {
+export function jobTypeLabel(value: string) {
   return ({
     novel_marathon: "长篇马拉松",
     analyze_book: "分层拆书",
@@ -127,7 +127,7 @@ function jobTypeLabel(value: string) {
   } as Record<string, string>)[value] ?? value;
 }
 
-function jobStatusLabel(value: string) {
+export function jobStatusLabel(value: string) {
   return ({ queued: "排队中", running: "生成中", done: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断" } as Record<string, string>)[value] ?? value;
 }
 
@@ -135,7 +135,7 @@ export function formatInteger(value: number) {
   return Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString("zh-CN") : "0";
 }
 
-function formatHeartbeat(value?: string | null) {
+export function formatHeartbeat(value?: string | null) {
   if (!value) return "--";
   const date = new Date(value.endsWith("Z") || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
   if (Number.isNaN(date.getTime())) return "--";

@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { BrowserRouter, useSearchParams } from "react-router-dom";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import {
   Activity,
   BarChart3,
@@ -7,6 +9,8 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FileUp,
   Download,
   FileText,
@@ -31,12 +35,16 @@ import {
 import { api } from "./api";
 import type { AnalysisRun, Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchHit, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendOverview, TrendSnapshot } from "./types";
 import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart } from "./charts";
-import { QualityPanel } from "./components/QualityPanel";
-import { JobBanner, MarathonControl, formatInteger } from "./components/JobStatus";
+import { MarathonControl, formatInteger } from "./components/JobStatus";
+import { AppShell } from "./components/AppShell";
+import { WorkspaceTabs } from "./components/WorkspaceTabs";
+import { ObjectiveEvidence, InsufficientEvidence, buildTrendEvidence } from "./features/trends/ObjectiveEvidence";
+import { parseTab, parseTheme, type Tab, type VisualTheme } from "./app/navigation";
 import "./styles.css";
+import "./styles/workspace.css";
 
-type Tab = "home" | "books" | "trends" | "trends-overview" | "studio" | "quality" | "settings";
-type VisualTheme = "atlas" | "nocturne";
+const HomeDashboard = lazy(() => import("./features/home/HomeDashboard").then((module) => ({ default: module.HomeDashboard })));
+const QualityPanel = lazy(() => import("./components/QualityPanel").then((module) => ({ default: module.QualityPanel })));
 
 const themeOptions: Array<{ id: VisualTheme; label: string }> = [
   { id: "atlas", label: "纸稿" },
@@ -300,8 +308,9 @@ const demoLlm: LlmStatus = {
 };
 
 function App() {
-  const [tab, setTab] = useState<Tab>(initialTab);
-  const [theme, setTheme] = useState<VisualTheme>(initialTheme);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = parseTab(searchParams.get("tab"));
+  const theme = parseTheme(searchParams.get("theme"));
   const previewMode = useMemo(isPreviewMode, []);
   const [books, setBooks] = useState<Book[]>([]);
   const [trends, setTrends] = useState<TrendSnapshot[]>([]);
@@ -327,6 +336,40 @@ function App() {
   const [trendOverview, setTrendOverview] = useState<TrendOverview | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [error, setError] = useState<string>("");
+  const systemMetrics = useQuery({
+    queryKey: ["system-metrics"],
+    queryFn: api.systemMetrics,
+    enabled: !previewMode,
+    refetchInterval: 5000,
+    retry: 1
+  });
+  const marathonJobs = useQuery({
+    queryKey: ["project-marathons", projects.map((item) => item.id).join(",")],
+    queryFn: async () => {
+      const values = await Promise.all(projects.map((item) => api.projectMarathon(item.id)));
+      return values.filter(Boolean) as Job[];
+    },
+    enabled: !previewMode && projects.length > 0,
+    refetchInterval: 5000,
+    retry: 0
+  });
+  const bookAnalysisRuns = useQuery({
+    queryKey: ["book-analysis-runs", books.map((item) => `${item.id}:${item.active_analysis_run_id ?? ""}`).join(",")],
+    queryFn: async () => {
+      const values = await Promise.all(
+        books.map(async (item) => ({
+          title: item.title,
+          runs: await api.bookAnalysisRuns(item.id)
+        }))
+      );
+      return values.flatMap((item) => item.runs
+        .filter((run) => run.status === "running")
+        .map((run) => ({ title: item.title, run })));
+    },
+    enabled: !previewMode && books.length > 0,
+    refetchInterval: 5000,
+    retry: 0
+  });
 
   const refresh = async () => {
     if (previewMode) {
@@ -342,7 +385,7 @@ function App() {
       setSelectedProjectId(demoProject.id);
       return;
     }
-    const [nextBooks, nextTrends, nextProjects, nextPresets, nextLlm, nextOverview, nextIntegrations] = await Promise.all([
+    const results = await Promise.allSettled([
       api.books(),
       api.trends(),
       api.projects(),
@@ -350,17 +393,27 @@ function App() {
       api.llmStatus(),
       api.trendsOverview(),
       api.integrations()
-    ]);
-    setBooks(nextBooks);
-    setTrends(nextTrends);
-    setProjects(nextProjects);
-    setPresets(nextPresets);
-    setLlm(nextLlm);
-    setTrendOverview(nextOverview);
-    setIntegrations(nextIntegrations);
-    if (!selectedBookId && nextBooks[0]) setSelectedBookId(nextBooks[0].id);
-    if (!selectedTrendId && nextTrends[0]) setSelectedTrendId(nextTrends[0].id);
-    if (!selectedProjectId && nextProjects[0]) setSelectedProjectId(nextProjects[0].id);
+    ] as const);
+    const [booksResult, trendsResult, projectsResult, presetsResult, llmResult, overviewResult, integrationsResult] = results;
+    if (booksResult.status === "fulfilled") {
+      setBooks(booksResult.value);
+      if (!selectedBookId && booksResult.value[0]) setSelectedBookId(booksResult.value[0].id);
+    }
+    if (trendsResult.status === "fulfilled") {
+      setTrends(trendsResult.value);
+      if (!selectedTrendId && trendsResult.value[0]) setSelectedTrendId(trendsResult.value[0].id);
+    }
+    if (projectsResult.status === "fulfilled") {
+      setProjects(projectsResult.value);
+      if (!selectedProjectId && projectsResult.value[0]) setSelectedProjectId(projectsResult.value[0].id);
+    }
+    if (presetsResult.status === "fulfilled") setPresets(presetsResult.value);
+    if (llmResult.status === "fulfilled") setLlm(llmResult.value);
+    if (overviewResult.status === "fulfilled") setTrendOverview(overviewResult.value);
+    if (integrationsResult.status === "fulfilled") setIntegrations(integrationsResult.value);
+    const failures = results.filter((result) => result.status === "rejected") as PromiseRejectedResult[];
+    if (failures.length === results.length) throw failures[0].reason;
+    if (failures.length) setError(`部分数据源加载失败（${failures.length}/${results.length}），其余模块已正常显示。`);
   };
 
   useEffect(() => {
@@ -532,90 +585,76 @@ function App() {
     const reports = projectDetail?.reports ?? [];
     return [...reports].sort((a, b) => b.id - a.id);
   }, [projectDetail]);
+  const selectedAnalysisRuns = ((bookDetail?.analysis_runs ?? []) as AnalysisRun[]);
+  const activeAnalysisRun = bookAnalysisRuns.data?.find((item) => item.run.status === "running")?.run
+    ?? selectedAnalysisRuns.find((item) => item.status === "running");
+  const taskMarathons = Array.from(new Map(
+    ([marathonJob, ...(marathonJobs.data ?? [])].filter(Boolean) as Job[]).map((item) => [item.id, item])
+  ).values());
+  const dashboardJobs = Array.from(new Map(
+    ([job, ...taskMarathons].filter(Boolean) as Job[]).map((item) => [item.id, item])
+  ).values());
 
   const selectTheme = (nextTheme: VisualTheme) => {
-    setTheme(nextTheme);
-    const url = new URL(window.location.href);
-    url.searchParams.set("theme", nextTheme);
-    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    const next = new URLSearchParams(searchParams);
+    next.set("theme", nextTheme);
+    setSearchParams(next, { replace: true });
   };
 
   const selectTab = (nextTab: Tab) => {
-    setTab(nextTab);
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", nextTab);
-    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", nextTab);
+    setSearchParams(next, { replace: true });
   };
 
   return (
-    <div className={`app theme-${theme}`}>
-      <aside className="sidebar">
-        <div className="brand">
-          <Sparkles size={24} />
-          <div>
-            <strong>Xizebooker</strong>
-            <span>Novel Intelligence OS</span>
-          </div>
-        </div>
-        <nav>
-          <TabButton active={tab === "home"} icon={<Home size={18} />} label="总控台" onClick={() => selectTab("home")} />
-          <TabButton active={tab === "books"} icon={<BookOpen size={18} />} label="拆书库" onClick={() => selectTab("books")} />
-          <TabButton active={tab === "trends"} icon={<BarChart3 size={18} />} label="趋势雷达" onClick={() => selectTab("trends")} />
-          <TabButton active={tab === "trends-overview"} icon={<Network size={18} />} label="总数据" onClick={() => selectTab("trends-overview")} />
-          <TabButton active={tab === "studio"} icon={<PenLine size={18} />} label="创作室" onClick={() => selectTab("studio")} />
-          <TabButton active={tab === "quality"} icon={<Activity size={18} />} label="AI质检" onClick={() => selectTab("quality")} />
-          <TabButton active={tab === "settings"} icon={<ServerCog size={18} />} label="API配置" onClick={() => selectTab("settings")} />
-        </nav>
-        <button className="ghost full" onClick={() => run("刷新", refresh)}>
-          <RefreshCw size={16} /> 刷新
-        </button>
-        {llm && <LlmBadge status={llm} onTest={() => run("测试模型连接", api.llmTest, setLlm)} />}
-      </aside>
-
-      <main className="workspace">
-        <header className="topbar">
-          <div>
-            <h1>{tabTitle(tab)}</h1>
-            <p>{tabSubtitle(tab)}</p>
-          </div>
-          <div className="topbarControls">
-            <ThemePicker theme={theme} onChange={selectTheme} />
-            {busy && (
-              <div className="status">
-                <Loader2 className="spin" size={16} />
-                {busy}
-              </div>
-            )}
-          </div>
-        </header>
-
-        {error && <div className="alert">{error}</div>}
-        {job && (
-          <JobBanner
-            job={job}
-            onCancel={() => run("取消任务", () => api.cancelJob(job.id), setJob)}
-            onRetry={() => run("重试任务", () => api.retryJob(job.id), setJob)}
-          />
-        )}
-        {marathonJob && marathonJob.id !== job?.id && (
-          <JobBanner
-            job={marathonJob}
-            onCancel={() => run("取消长篇任务", () => api.cancelJob(marathonJob.id), setMarathonJob)}
-            onRetry={() => run("重试长篇任务", () => api.retryJob(marathonJob.id), setMarathonJob)}
-          />
-        )}
+    <AppShell
+      tab={tab}
+      theme={theme}
+      llm={llm}
+      busy={busy}
+      error={error}
+      metrics={systemMetrics.data}
+      jobs={[
+        ...(job ? [{
+          job,
+          onCancel: () => { void run("取消任务", () => api.cancelJob(job.id), setJob); },
+          onRetry: () => { void run("重试任务", () => api.retryJob(job.id), setJob); }
+        }] : []),
+        ...(marathonJob && marathonJob.id !== job?.id ? [{
+          job: marathonJob,
+          onCancel: () => { void run("取消长篇任务", () => api.cancelJob(marathonJob.id), setMarathonJob); },
+          onRetry: () => { void run("重试长篇任务", () => api.retryJob(marathonJob.id), setMarathonJob); }
+        }] : []),
+        ...(marathonJobs.data ?? []).filter((item) => item.id !== marathonJob?.id && item.id !== job?.id).map((item) => ({
+          job: item,
+          onCancel: () => { void run("取消长篇任务", () => api.cancelJob(item.id)); },
+          onRetry: () => { void run("重试长篇任务", () => api.retryJob(item.id)); }
+        }))
+      ]}
+      analyses={bookAnalysisRuns.data ?? (activeAnalysisRun && activeBook ? [{ run: activeAnalysisRun, title: activeBook.title }] : [])}
+      onNavigate={selectTab}
+      onThemeChange={selectTheme}
+      onRefresh={() => { void run("刷新数据", refresh); }}
+      onTestLlm={() => { void run("测试模型连接", api.llmTest, setLlm); }}
+    >
+      <Suspense fallback={<div className="pageLoading"><Loader2 className="spin" size={18} /><span>正在加载工作区</span></div>}>
 
         {tab === "home" && (
-          <HomePanel
+          <HomeDashboard
             books={books}
             trends={trends}
             projects={projects}
             project={selectedProject}
-            book={activeBook}
             board={board}
             market={market}
             llm={llm}
             reports={latestReports}
+            qualityDebt={qualityDebt}
+            trendOverview={trendOverview}
+            jobs={dashboardJobs}
+            analysisRun={activeAnalysisRun}
+            metrics={systemMetrics.data}
             onOpen={selectTab}
           />
         )}
@@ -777,8 +816,8 @@ function App() {
             }}
           />
         )}
-      </main>
-    </div>
+      </Suspense>
+    </AppShell>
   );
 }
 
@@ -1157,7 +1196,7 @@ function ApiSettingsPanel({
           </div>
           <div>
             <span>Key</span>
-            <strong>{settings?.has_api_key ? settings.api_key_preview || "已保存" : "未配置"}</strong>
+            <strong>{settings?.has_api_key ? "已配置" : "未配置"}</strong>
           </div>
           <div>
             <span>兜底演示</span>
@@ -1172,12 +1211,16 @@ function ApiSettingsPanel({
             <strong>{status?.wire_api || wireApi}</strong>
           </div>
           <div>
-            <span>模型请求</span>
+            <span>进程启动后请求</span>
             <strong>{metrics?.provider.request_count ?? status?.provider_metrics?.request_count ?? 0}</strong>
           </div>
           <div>
             <span>非2xx响应</span>
             <strong>{metrics?.provider.failure_count ?? status?.provider_metrics?.failure_count ?? 0}</strong>
+          </div>
+          <div>
+            <span>本进程成功率</span>
+            <strong>{providerSuccessRate(metrics, status)}%</strong>
           </div>
           <div>
             <span>平均延迟</span>
@@ -1186,6 +1229,10 @@ function ApiSettingsPanel({
           <div>
             <span>最近状态</span>
             <strong>{metrics?.provider.last_request?.status ?? status?.provider_metrics?.last_request?.status ?? "--"}</strong>
+          </div>
+          <div>
+            <span>最近模型请求</span>
+            <strong>{formatProviderRequestTime(metrics, status)}</strong>
           </div>
           <div>
             <span>已报告 Token</span>
@@ -1254,90 +1301,126 @@ function ApiSettingsPanel({
             </button>
           </div>
         </div>
-        <div className="settingsForm">
-          <FormInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
-          <label className="field">
-            <span>Wire API</span>
-            <select value={wireApi} onChange={(event) => setWireApi(event.target.value)}>
-              <option value="auto">自动兼容</option>
-              <option value="responses">Responses API</option>
-              <option value="chat_completions">Chat Completions</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>认证方式</span>
-            <select value={authMode} onChange={(event) => setAuthMode(event.target.value)}>
-              <option value="bearer">Authorization Bearer</option>
-              <option value="api_key">api-key Header</option>
-              <option value="x_api_key">x-api-key Header</option>
-              <option value="both">同时发送</option>
-              <option value="none">无需认证（本地模型）</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>JSON 模式</span>
-            <select value={jsonMode} onChange={(event) => setJsonMode(event.target.value)}>
-              <option value="auto">自动降级</option>
-              <option value="native">原生 response_format</option>
-              <option value="prompt">仅提示词约束</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>推理强度</span>
-            <select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value)}>
-              <option value="">服务商默认</option>
-              <option value="minimal">Minimal</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </label>
-          <FormInput label="请求超时（秒）" value={requestTimeout} onChange={setRequestTimeout} />
-          <FormInput label="单轮最大输出 Token" value={maxOutputTokens} onChange={setMaxOutputTokens} />
-          <FormInput label="API 并发请求数" value={maxConcurrency} onChange={setMaxConcurrency} />
-          <FormInput label="Chat Model" value={chatModel} onChange={setChatModel} />
-          <FormInput label="Embedding Model" value={embeddingModel} onChange={setEmbeddingModel} />
-          <label className="field">
-            <span>Embedding Backend</span>
-            <select value={embeddingBackend} onChange={(event) => setEmbeddingBackend(event.target.value)}>
-              <option value="auto">自动选择</option>
-              <option value="openai">OpenAI 兼容 API</option>
-              <option value="bge_m3">本地 BGE-M3</option>
-              <option value="hash_ngram">本地词法兜底</option>
-            </select>
-          </label>
-          <FormInput label="本地向量模型路径" value={embeddingModelPath} onChange={setEmbeddingModelPath} />
-          <label className="field">
-            <span>API Key</span>
-            <input
-              type="password"
-              value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
-              placeholder={settings?.has_api_key ? `已保存：${settings.api_key_preview}` : "粘贴你的 API Key"}
-              autoComplete="off"
-            />
-          </label>
-          <div className="toggleRows">
-            <label>
-              <input type="checkbox" checked={allowFake} onChange={(event) => setAllowFake(event.target.checked)} />
-              未配置或失败时允许演示兜底
-            </label>
-            <label>
-              <input type="checkbox" checked={aiFinalReport} onChange={(event) => setAiFinalReport(event.target.checked)} />
-              全书末级报告使用 AI
-            </label>
-            <label>
-              <input type="checkbox" checked={aiQualityCheck} onChange={(event) => setAiQualityCheck(event.target.checked)} />
-              章节质检使用 AI
-            </label>
-            <label>
-              <input type="checkbox" checked={clearKey} onChange={(event) => setClearKey(event.target.checked)} />
-              清空已保存 API Key
-            </label>
-          </div>
-        </div>
+        <WorkspaceTabs
+          label="API 配置分组"
+          defaultValue="provider"
+          tabs={[
+            {
+              value: "provider",
+              label: "服务商与协议",
+              content: <div className="settingsForm settingsGroup">
+                <FormInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
+                <FormInput label="Chat Model" value={chatModel} onChange={setChatModel} />
+                <label className="field">
+                  <span>Wire API</span>
+                  <select value={wireApi} onChange={(event) => setWireApi(event.target.value)}>
+                    <option value="auto">自动兼容</option>
+                    <option value="responses">Responses API</option>
+                    <option value="chat_completions">Chat Completions</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>认证方式</span>
+                  <select value={authMode} onChange={(event) => setAuthMode(event.target.value)}>
+                    <option value="bearer">Authorization Bearer</option>
+                    <option value="api_key">api-key Header</option>
+                    <option value="x_api_key">x-api-key Header</option>
+                    <option value="both">同时发送</option>
+                    <option value="none">无需认证（本地模型）</option>
+                  </select>
+                </label>
+                <label className="field settingsKeyField">
+                  <span>API Key</span>
+                  <input
+                    type="password"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                    placeholder={settings?.has_api_key ? "已配置，留空表示保持不变" : "输入 API Key"}
+                    autoComplete="new-password"
+                  />
+                  <small>{settings?.has_api_key ? "已配置" : "未配置"}</small>
+                </label>
+              </div>
+            },
+            {
+              value: "generation",
+              label: "生成参数",
+              content: <div className="settingsForm settingsGroup">
+                <label className="field">
+                  <span>JSON 模式</span>
+                  <select value={jsonMode} onChange={(event) => setJsonMode(event.target.value)}>
+                    <option value="auto">自动降级</option>
+                    <option value="native">原生 response_format</option>
+                    <option value="prompt">仅提示词约束</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>推理强度</span>
+                  <select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value)}>
+                    <option value="">服务商默认</option>
+                    <option value="minimal">Minimal</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                  </select>
+                </label>
+                <FormInput label="请求超时（秒）" value={requestTimeout} onChange={setRequestTimeout} />
+                <FormInput label="单轮最大输出 Token" value={maxOutputTokens} onChange={setMaxOutputTokens} />
+                <FormInput label="API 并发请求数" value={maxConcurrency} onChange={setMaxConcurrency} />
+                <div className="toggleRows settingsToggles">
+                  <label><input type="checkbox" checked={aiFinalReport} onChange={(event) => setAiFinalReport(event.target.checked)} />全书末级报告使用 AI</label>
+                  <label><input type="checkbox" checked={aiQualityCheck} onChange={(event) => setAiQualityCheck(event.target.checked)} />章节质检使用 AI</label>
+                </div>
+              </div>
+            },
+            {
+              value: "embedding",
+              label: "向量检索",
+              content: <div className="settingsForm settingsGroup">
+                <FormInput label="Embedding Model" value={embeddingModel} onChange={setEmbeddingModel} />
+                <label className="field">
+                  <span>Embedding Backend</span>
+                  <select value={embeddingBackend} onChange={(event) => setEmbeddingBackend(event.target.value)}>
+                    <option value="auto">自动选择</option>
+                    <option value="openai">OpenAI 兼容 API</option>
+                    <option value="bge_m3">本地 BGE-M3</option>
+                    <option value="hash_ngram">本地词法兜底</option>
+                  </select>
+                </label>
+                <FormInput label="本地向量模型路径" value={embeddingModelPath} onChange={setEmbeddingModelPath} />
+                <div className="settingsInfoBand">
+                  <span>当前后端</span><strong>{status?.embedding_backend || embeddingBackend}</strong>
+                  <span>语义向量</span><strong>{status?.semantic_embeddings ? "已启用" : "词法兜底"}</strong>
+                </div>
+              </div>
+            },
+            {
+              value: "operations",
+              label: "安全与运维",
+              content: <div className="settingsOperations">
+                <div className="toggleRows settingsToggles">
+                  <label><input type="checkbox" checked={allowFake} onChange={(event) => setAllowFake(event.target.checked)} />模型失败时允许本地演示兜底</label>
+                  <label><input type="checkbox" checked={clearKey} onChange={(event) => setClearKey(event.target.checked)} />保存时清空已配置的 API Key</label>
+                </div>
+                <div className="settingsInfoBand">
+                  <span>后台工作器</span><strong>{metrics?.maintenance.workers_running ?? 0}</strong>
+                  <span>最近备份</span><strong>{backups[0] ? `${backups[0].filename} · ${formatBytes(backups[0].size_bytes)}` : "暂无"}</strong>
+                </div>
+                <button className="secondary" type="button" onClick={createBackup} disabled={saving}><Download size={16} /> 立即备份</button>
+              </div>
+            }
+          ]}
+        />
         {message && <div className="notice">{message}</div>}
-        <JsonBlock title="当前状态" data={status ?? {}} />
+        <details className="statusDisclosure">
+          <summary>连接诊断</summary>
+          <div className="sourceLedger">
+            <span><b>{status?.wire_api || "--"}</b> 协议</span>
+            <span><b>{status?.auth_mode || "--"}</b> 鉴权</span>
+            <span><b>{status?.provider_metrics?.last_request?.status ?? "--"}</b> 最近状态</span>
+            <span><b>{Math.round(status?.provider_metrics?.average_latency_ms ?? 0)} ms</b> 平均延迟</span>
+          </div>
+        </details>
       </div>
     </section>
   );
@@ -1381,6 +1464,13 @@ function BooksPanel({
   const [hits, setHits] = useState<BookSearchHit[]>([]);
   const [analysisMode, setAnalysisMode] = useState("auto");
   const [analysisDepth, setAnalysisDepth] = useState("standard");
+  const [bookQuery, setBookQuery] = useState("");
+  const [bookStatus, setBookStatus] = useState("all");
+  const filteredBooks = books.filter((item) => {
+    const matchesQuery = !bookQuery.trim() || `${item.title} ${item.filename}`.toLowerCase().includes(bookQuery.trim().toLowerCase());
+    const matchesStatus = bookStatus === "all" || item.status === bookStatus;
+    return matchesQuery && matchesStatus;
+  });
   return (
     <section className="grid two">
       <div className="panel">
@@ -1391,17 +1481,28 @@ function BooksPanel({
             <input hidden type="file" accept=".txt,.md,.epub" onChange={(e) => e.target.files?.[0] && onUpload(e.target.files[0])} />
           </label>
         </div>
+        <div className="libraryFilters">
+          <label><Search size={14} /><input value={bookQuery} onChange={(event) => setBookQuery(event.target.value)} placeholder="搜索书名或文件" /></label>
+          <select value={bookStatus} onChange={(event) => setBookStatus(event.target.value)} aria-label="书籍状态">
+            <option value="all">全部状态</option>
+            <option value="uploaded">待分析</option>
+            <option value="analyzing">分析中</option>
+            <option value="analyzed">已分析</option>
+            <option value="failed">失败</option>
+          </select>
+        </div>
         <div className="list">
-          {books.map((item) => (
+          {filteredBooks.map((item) => (
             <button key={item.id} className={selectedBookId === item.id ? "row active" : "row"} onClick={() => setSelectedBookId(item.id)}>
               <span className="snapshotTitle">
                 <strong>{item.title}</strong>
                 {item.duplicate_of_id && <small className="dataKind failed">重复 #{item.duplicate_of_id}</small>}
               </span>
-              <span>{item.chapter_count} 章 · {item.word_count} 字 · {item.status}</span>
+              <span>{item.chapter_count} 章 · {formatInteger(item.word_count)} 字 · {item.status}</span>
+              <small>{item.analysis_version || "未生成版本"} · {analysisSourceLabel(item.analysis_result_source || item.llm_mode || "")}</small>
             </button>
           ))}
-          {!books.length && <Empty text="上传 txt、md 或 epub 后开始拆书。" />}
+          {!filteredBooks.length && <Empty text={books.length ? "没有符合筛选条件的书籍。" : "上传 txt、md 或 epub 后开始拆书。"} />}
         </div>
       </div>
       <div className="panel wide">
@@ -1454,59 +1555,98 @@ function BooksPanel({
               </div>
             )}
             <Metrics items={[["章节", book.chapter_count], ["字数", book.word_count], ["状态", book.status]]} />
-            <AnalysisRunHistory book={book} runs={analysisRuns} onActivate={(runId) => onActivateRun(book.id, runId)} />
-            <TextBlock title="全局总结" text={book.summary || "尚未生成全书总结。"} />
-            <BookStyleOverview data={stylePayload} />
-            <StageBreakdown data={stylePayload} />
-            {latestStyle && (
-              <div className="styleProfileBox">
-                <h3>文风学习样本</h3>
-                <div className="styleProfileGrid">
-                  <SignalList title="钩子" items={latestStyle.hooks} />
-                  <SignalList title="冲突" items={latestStyle.conflicts} />
-                  <SignalList title="爽点" items={latestStyle.reader_rewards} />
-                  <SignalList title="写作方法" items={latestStyle.lessons} />
-                </div>
-              </div>
-            )}
-            <GraphView
-              title="逻辑图谱"
-              graph={graph}
-              loadFactions={selectedBookId ? () => api.bookGraphFactions(selectedBookId) : undefined}
+            <WorkspaceTabs
+              label="拆书报告视图"
+              defaultValue="overview"
+              tabs={[
+                {
+                  value: "overview",
+                  label: "总览",
+                  content: <>
+                    <TextBlock title="全局总结" text={book.summary || "尚未生成全书总结。"} />
+                    <BookStyleOverview data={stylePayload} />
+                  </>
+                },
+                {
+                  value: "chapters",
+                  label: "章节",
+                  badge: chapters.length,
+                  content: <>
+                    <MiniTable title="章节摘要" rows={chapters.slice(0, 40)} fields={["chapter_index", "title", "summary"]} />
+                    <DeepAnalysisView chapters={chapters} />
+                  </>
+                },
+                {
+                  value: "stories",
+                  label: "小故事 / 分卷",
+                  badge: toRecordList(stylePayload.arc_summaries).length || toRecordList(stylePayload.final_arc_summaries).length,
+                  content: <StageBreakdown data={stylePayload} />
+                },
+                {
+                  value: "characters",
+                  label: "人物关系",
+                  badge: characters.length,
+                  content: <>
+                    <GraphView
+                      title="人物与势力图谱"
+                      graph={graph}
+                      loadFactions={selectedBookId ? () => api.bookGraphFactions(selectedBookId) : undefined}
+                    />
+                    <div className="columns twoCols">
+                      <MiniTable title="人物" rows={characters.slice(0, 40)} fields={["name", "role", "state"]} />
+                      <MiniTable title="人物关系" rows={relations.slice(0, 40)} fields={["source_name", "relation_type", "target_name"]} />
+                    </div>
+                  </>
+                },
+                {
+                  value: "logic",
+                  label: "伏笔与逻辑",
+                  badge: clues.length,
+                  content: <div className="columns twoCols">
+                    <MiniTable title="事实" rows={facts.slice(0, 60)} fields={["fact_type", "content"]} />
+                    <MiniTable title="伏笔" rows={clues.slice(0, 60)} fields={["content", "status"]} />
+                  </div>
+                },
+                {
+                  value: "style",
+                  label: "文风 Skill",
+                  content: <BookStyleSkill data={stylePayload} profile={latestStyle} />
+                },
+                {
+                  value: "evidence",
+                  label: "证据",
+                  badge: analysisRuns.length,
+                  content: <>
+                    <AnalysisRunHistory book={book} runs={analysisRuns} onActivate={(runId) => onActivateRun(book.id, runId)} />
+                    <section className="searchBox evidenceSearch">
+                      <div className="searchControls">
+                        <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="检索人物、伏笔、设定、事件" />
+                        <button
+                          className="secondary"
+                          onClick={async () => {
+                            if (!query.trim()) return;
+                            const result = await onSearch(book.id, query.trim());
+                            setHits(result?.results ?? []);
+                          }}
+                        >
+                          <Search size={16} /> 检索证据
+                        </button>
+                      </div>
+                      {!!hits.length && (
+                        <div className="searchResults">
+                          {hits.map((hit, index) => (
+                            <article key={index} className="hit">
+                              <small>{formatSearchMetadata(hit)}</small>
+                              <p>{hit.content}</p>
+                            </article>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                }
+              ]}
             />
-            <section className="searchBox">
-              <div className="searchControls">
-                <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="检索人物、伏笔、设定、事件" />
-                <button
-                  className="secondary"
-                  onClick={async () => {
-                    if (!query.trim()) return;
-                    const result = await onSearch(book.id, query.trim());
-                    setHits(result?.results ?? []);
-                  }}
-                >
-                  <Search size={16} /> 检索
-                </button>
-              </div>
-              {!!hits.length && (
-                <div className="searchResults">
-                  {hits.map((hit, index) => (
-                    <article key={index} className="hit">
-                      <small>{formatSearchMetadata(hit)}</small>
-                      <p>{hit.content}</p>
-                    </article>
-                  ))}
-                </div>
-              )}
-            </section>
-            <div className="columns">
-              <MiniTable title="章节摘要" rows={chapters.slice(0, 12)} fields={["chapter_index", "title", "summary"]} />
-              <MiniTable title="人物" rows={characters.slice(0, 12)} fields={["name", "role", "state"]} />
-              <MiniTable title="人物关系" rows={relations.slice(0, 12)} fields={["source_name", "relation_type", "target_name"]} />
-              <MiniTable title="事实" rows={facts.slice(0, 12)} fields={["fact_type", "content"]} />
-              <MiniTable title="伏笔" rows={clues.slice(0, 12)} fields={["content", "status"]} />
-            </div>
-            <DeepAnalysisView chapters={chapters} />
           </>
         ) : (
           <Empty text="选择一本书查看拆解报告。" />
@@ -1956,8 +2096,11 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
     const categories = (overview?.categories?.length ? overview.categories : Object.entries(categoryStats)
       .filter(([_, count]) => count > 0)
       .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 15)).map((item) => ({ name: item.name, count: item.count }));
+      .sort((a, b) => b.count - a.count))
+      .filter((item) => Number(item.count || 0) > 0)
+      .sort((a, b) => Number(b.count || 0) - Number(a.count || 0))
+      .slice(0, 15)
+      .map((item) => ({ name: item.name, count: item.count }));
 
     const keywords = Object.entries(keywordStats)
       .filter(([_, count]) => count > 0)
@@ -1976,7 +2119,7 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
     const normalized = values.map(v => Math.round((v / maxVal) * 100));
     return {
       categories,
-      datasets: [{ name: '全平台汇总', values: normalized }]
+      datasets: [{ name: overviewData.platforms.length >= 2 ? "跨平台汇总" : "单平台样本", values: normalized }]
     };
   }, [overviewData]);
 
@@ -2007,6 +2150,24 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
 
     return { platforms: platformList, categories: categoryList, data };
   }, [overviewData]);
+
+  const overviewCapturedAt = overview?.captured_at || overviewData.validTrends[0]?.captured_at || "";
+  const overviewAgeDays = overviewCapturedAt
+    ? Math.max(0, Math.floor((Date.now() - new Date(overviewCapturedAt).getTime()) / 86_400_000))
+    : 999;
+  const overviewCanInfer = overviewData.totalItems >= 30 && overviewData.validTrends.length > 0 && overviewAgeDays <= 30;
+  const overviewCanClaimCrossPlatform = overviewCanInfer && overviewData.platforms.length >= 2;
+  const overviewEvidence: ReturnType<typeof buildTrendEvidence> = {
+    sampleCount: overviewData.totalItems,
+    platformCount: overviewData.platforms.length,
+    capturedAt: overviewCapturedAt,
+    ageDays: overviewAgeDays,
+    validSource: overviewData.validTrends.length > 0,
+    canInferTrend: overviewCanInfer,
+    canClaimCrossPlatform: overviewCanClaimCrossPlatform,
+    confidence: !overviewCanInfer ? "低" : overviewData.totalItems >= 100 && overviewCanClaimCrossPlatform && overviewAgeDays <= 7 ? "高" : "中",
+    scope: overviewCanClaimCrossPlatform ? "跨平台趋势" : overviewCanInfer ? "单平台趋势" : "描述性样本"
+  };
 
   if (!trends.length) {
     return (
@@ -2048,9 +2209,16 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
       <div className="panelHead">
         <h2>总数据分析</h2>
         <span className="muted">
-          有效平台 {overviewData.validTrends.length} 个 · 共 {overviewData.totalItems} 条数据
+          覆盖平台 {overviewData.platforms.length} 个 · 共 {overviewData.totalItems} 条数据
         </span>
       </div>
+      <section className="evidenceStrip overviewEvidence" aria-label="汇总证据质量">
+        <div className="evidenceItem"><span><small>样本</small><strong>N={overviewEvidence.sampleCount}</strong></span></div>
+        <div className="evidenceItem"><span><small>平台</small><strong>{overviewEvidence.platformCount} 个</strong></span></div>
+        <div className="evidenceItem"><span><small>有效快照</small><strong>{overviewData.validTrends.length}</strong></span></div>
+        <div className="evidenceItem"><span><small>数据年龄</small><strong>{overviewEvidence.ageDays <= 30 ? `${overviewEvidence.ageDays} 天` : "已过期"}</strong></span></div>
+        <div className={`evidenceConfidence confidence-${overviewEvidence.confidence}`}><span><small>可信度</small><strong>{overviewEvidence.confidence} · {overviewEvidence.scope}</strong></span></div>
+      </section>
       {overview && (
         <div className="sourceLedger" aria-label="趋势数据来源">
           <span><b>{overview.data_kinds.live || 0}</b> 实时快照</span>
@@ -2106,68 +2274,23 @@ function TrendsOverviewPanel({ trends, overview }: { trends: TrendSnapshot[]; ov
         </div>
       </div>
 
-      {/* 总数据可视化 */}
-      <div style={{ marginTop: '2rem' }}>
-        <h3 style={{ marginBottom: '1rem', fontSize: '1.1rem', fontWeight: 600 }}>全平台数据可视化</h3>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '1.5rem', marginBottom: '2rem' }}>
-          {overviewData.platforms.length > 0 && (
-            <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-              <PlatformDistributionChart data={overviewData.platforms} />
-            </div>
-          )}
-          {categoryRadarData.categories.length > 0 && (
-            <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-              <CategoryRadarChart categories={categoryRadarData.categories} datasets={categoryRadarData.datasets} />
-            </div>
-          )}
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.5rem', marginBottom: '2rem' }}>
-          {overviewData.keywords.length > 0 && (
-            <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-              <KeywordCloudChart keywords={overviewData.keywords} />
-            </div>
-          )}
-          {heatmapData.data.length > 0 && (
-            <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-              <CategoryPlatformHeatmap
-                platforms={heatmapData.platforms}
-                categories={heatmapData.categories}
-                data={heatmapData.data}
-              />
-            </div>
-          )}
-          {overviewData.categories.length > 0 && (
-            <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-              <DistributionBarChart
-                categories={overviewData.categories.map(c => c.name)}
-                counts={overviewData.categories.map(c => c.count)}
-                title="全平台类型分布"
-              />
-            </div>
-          )}
-        </div>
-
-        {/* 平台详细列表 */}
-        <div style={{ marginTop: '2rem' }}>
-          <h3 style={{ marginBottom: '1rem', fontSize: '1rem', fontWeight: 600 }}>平台详情</h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '1rem' }}>
-            {overviewData.platforms.map(p => (
-              <div key={p.name} style={{
-                background: 'var(--panel-bg)',
-                borderRadius: '6px',
-                padding: '1rem',
-                border: '1px solid var(--border-color)'
-              }}>
-                <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>{p.name}</div>
-                <div style={{ fontSize: '1.5rem', fontWeight: 600 }}>{p.count}</div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{p.percent}% 占比</div>
-              </div>
-            ))}
+      {overviewCanInfer ? (
+        <section className="trendCharts">
+          <h3>{overviewCanClaimCrossPlatform ? "跨平台数据可视化" : "单平台样本可视化"}</h3>
+          <div className="trendChartGrid">
+            {overviewData.platforms.length >= 2 && <div className="chartFrame"><PlatformDistributionChart data={overviewData.platforms} /></div>}
+            {categoryRadarData.categories.length > 0 && <div className="chartFrame"><CategoryRadarChart categories={categoryRadarData.categories} datasets={categoryRadarData.datasets} /></div>}
+            {overviewData.keywords.length > 0 && <div className="chartFrame wide"><KeywordCloudChart keywords={overviewData.keywords} /></div>}
+            {overviewCanClaimCrossPlatform && heatmapData.data.length > 0 && (
+              <div className="chartFrame wide"><CategoryPlatformHeatmap platforms={heatmapData.platforms} categories={heatmapData.categories} data={heatmapData.data} /></div>
+            )}
+            {overviewData.categories.length > 0 && (
+              <div className="chartFrame wide"><DistributionBarChart categories={overviewData.categories.map((item) => item.name)} counts={overviewData.categories.map((item) => item.count)} title="类型样本分布" /></div>
+            )}
           </div>
-        </div>
-      </div>
+        </section>
+      ) : <InsufficientEvidence evidence={overviewEvidence} />}
+      <MiniTable title="平台证据明细" rows={overviewData.platforms} fields={["name", "count", "percent"]} />
     </section>
   );
 }
@@ -2202,6 +2325,7 @@ function TrendsPanel({
   const categoryRows = toRecordList(analysis.category_distribution);
   const tagRows = toRecordList(analysis.tag_cloud);
   const heatBands = (analysis.heat_bands ?? {}) as Record<string, unknown>;
+  const evidence = buildTrendEvidence(detail);
 
   // 准备图表数据 - 只显示当前选中平台的数据
   const platformData = useMemo(() => {
@@ -2379,6 +2503,7 @@ function TrendsPanel({
                   : `解析器 ${detail.parser_version || "历史版本"} · 数据不会与内置样本混合统计`}
               </span>
             </div>
+            <ObjectiveEvidence snapshot={detail} />
             <div className="trendMetrics">
               <div>
                 <span>样本</span>
@@ -2410,59 +2535,46 @@ function TrendsPanel({
               <SignalList title="读者钩子" items={toTextList(analysis.reader_hooks)} />
             </div>
 
-            {/* 图表可视化区域 */}
-            <div style={{ marginTop: '2rem' }}>
-              <h3 style={{ marginBottom: '1rem', fontSize: '1.1rem', fontWeight: 600 }}>数据可视化</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '1.5rem', marginBottom: '2rem' }}>
-                {platformData.length > 0 && (
-                  <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-                    <PlatformDistributionChart data={platformData} />
-                  </div>
-                )}
-                {categoryChartData.categories.length > 0 && (
-                  <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-                    <CategoryRadarChart categories={categoryChartData.categories} datasets={categoryChartData.datasets} />
-                  </div>
-                )}
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.5rem', marginBottom: '2rem' }}>
-                {keywordData.length > 0 && (
-                  <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-                    <KeywordCloudChart keywords={keywordData} />
-                  </div>
-                )}
-                {heatmapData.data.length > 0 && (
-                  <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-                    <CategoryPlatformHeatmap
-                      platforms={heatmapData.platforms}
-                      categories={heatmapData.categories}
-                      data={heatmapData.data}
-                    />
-                  </div>
-                )}
-                {categoryRows.length > 0 && (
-                  <div style={{ background: 'var(--panel-bg)', borderRadius: '8px', padding: '1rem' }}>
-                    <DistributionBarChart
-                      categories={categoryRows.slice(0, 15).map((r: any) => String(r.name || ''))}
-                      counts={categoryRows.slice(0, 15).map((r: any) => Number(r.count || 0))}
-                      title="类型热度分布"
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
+            {evidence.canInferTrend ? (
+              <section className="trendCharts" aria-label="趋势图表">
+                <h3>数据可视化</h3>
+                <div className="trendChartGrid">
+                  {platformData.length > 1 && <div className="chartFrame"><PlatformDistributionChart data={platformData} /></div>}
+                  {categoryChartData.categories.length > 0 && (
+                    <div className="chartFrame"><CategoryRadarChart categories={categoryChartData.categories} datasets={categoryChartData.datasets} /></div>
+                  )}
+                  {keywordData.length > 0 && <div className="chartFrame wide"><KeywordCloudChart keywords={keywordData} /></div>}
+                  {heatmapData.data.length > 0 && (
+                    <div className="chartFrame wide">
+                      <CategoryPlatformHeatmap platforms={heatmapData.platforms} categories={heatmapData.categories} data={heatmapData.data} />
+                    </div>
+                  )}
+                  {categoryRows.length > 0 && (
+                    <div className="chartFrame wide">
+                      <DistributionBarChart
+                        categories={categoryRows.slice(0, 15).map((row) => String(row.name || ""))}
+                        counts={categoryRows.slice(0, 15).map((row) => Number(row.count || 0))}
+                        title="类型样本分布"
+                      />
+                    </div>
+                  )}
+                </div>
+              </section>
+            ) : <InsufficientEvidence evidence={evidence} />}
 
-            <section className="trendSignalGrid">
-              {signalCards.map((card, index) => (
-                <article key={`${String(card.title ?? "signal")}-${index}`} className="trendSignalCard">
-                  <strong>{String(card.title ?? "信号")}</strong>
-                  <div>
-                    {toTextList(card.signals).map((signal, signalIndex) => <span key={`${signal}-${signalIndex}`}>{signal}</span>)}
-                  </div>
-                  <p>{String(card.action ?? "")}</p>
-                </article>
-              ))}
-            </section>
+            {evidence.canInferTrend && (
+              <section className="trendSignalGrid">
+                {signalCards.map((card, index) => (
+                  <article key={`${String(card.title ?? "signal")}-${index}`} className="trendSignalCard">
+                    <strong>{String(card.title ?? "信号")}</strong>
+                    <div>
+                      {toTextList(card.signals).map((signal, signalIndex) => <span key={`${signal}-${signalIndex}`}>{signal}</span>)}
+                    </div>
+                    <p>{String(card.action ?? "")}</p>
+                  </article>
+                ))}
+              </section>
+            )}
             <div className="columns twoCols">
               <MiniTable title="题材分布" rows={categoryRows} fields={["name", "count", "share"]} />
               <MiniTable title="标签分布" rows={tagRows} fields={["name", "count", "share"]} />
@@ -2471,11 +2583,15 @@ function TrendsPanel({
               <MiniTable title="标题模式" rows={titleDetails} fields={["pattern", "hits", "use"]} />
               <MiniTable title="钩子用法" rows={hookDetails} fields={["hook", "usage"]} />
             </div>
-            <div className="signalRows">
-              <SignalList title="创作角度" items={toTextList(analysis.creation_angles)} />
-              <SignalList title="机会缺口" items={toTextList(analysis.opportunity_gaps)} />
-            </div>
-            <SignalList title="工作流建议" items={toTextList(analysis.workflow_recommendation)} />
+            {evidence.canInferTrend && (
+              <>
+                <div className="signalRows">
+                  <SignalList title="创作角度" items={toTextList(analysis.creation_angles)} />
+                  <SignalList title="机会缺口" items={toTextList(analysis.opportunity_gaps)} />
+                </div>
+                <SignalList title="工作流建议" items={toTextList(analysis.workflow_recommendation)} />
+              </>
+            )}
             <MiniTable title="榜单元数据" rows={(detail.items ?? []).slice(0, 30)} fields={["rank", "title", "author", "category", "category_source", "heat"]} />
           </>
         ) : (
@@ -2627,6 +2743,8 @@ function StudioPanel({
   const [viewDraftId, setViewDraftId] = useState<number | null>(null);
   const [planEdit, setPlanEdit] = useState({ title: "", arc: "", brief: "", detailed: "" });
   const [draftEdit, setDraftEdit] = useState({ title: "", content: "", summary: "" });
+  const [studioView, setStudioView] = useState<"create" | "write" | "plan" | "memory">("write");
+  const [creationStep, setCreationStep] = useState(1);
   const project = detail?.project;
   const isPreviewProject = project?.status === "preview";
   const selectedPlan = (detail?.plans ?? []).find((plan) => plan.chapter_no === chapterNo);
@@ -2639,6 +2757,11 @@ function StudioPanel({
     .filter((report) => report.chapter_no === chapterNo && (!selectedDraft || report.draft_id === selectedDraft.id))
     .sort((a, b) => b.id - a.id)[0];
   const selectedScenes = (detail?.scenes ?? []).filter((scene) => scene.chapter_no === chapterNo);
+  const chapterNumbers = Array.from(new Set([
+    ...(detail?.plans ?? []).map((item) => item.chapter_no),
+    ...(detail?.drafts ?? []).map((item) => item.chapter_no),
+    chapterNo
+  ])).sort((a, b) => a - b).slice(-120);
   const selectedPreset = presets.find((preset) => preset.id === presetId);
   const selectedStyleBook = books.find((book) => book.id === form.style_reference_book_id);
   const targetWords = Number(form.target_words || 300000);
@@ -2751,20 +2874,30 @@ function StudioPanel({
   }, [selectedDraft?.id, selectedDraft?.title, selectedDraft?.content, selectedDraft?.summary, selectedPlan?.title, chapterNo]);
 
   return (
-    <section className="grid studio">
-      <label className="mobileProjectPicker">
-        <span>当前项目</span>
-        <select
-          value={selectedProjectId ?? ""}
-          onChange={(event) => event.target.value && setSelectedProjectId(Number(event.target.value))}
-        >
-          <option value="">选择项目</option>
-          {projects.map((item) => (
-            <option key={item.id} value={item.id}>{item.title}</option>
-          ))}
-        </select>
-      </label>
-      <div className="panel">
+    <section className={`grid studio studio-${studioView}`}>
+      <div className="studioModeBar">
+        <div className="studioModes" role="tablist" aria-label="创作室视图">
+          <button className={studioView === "create" ? "active" : ""} type="button" onClick={() => setStudioView("create")}><Wand2 size={15} /> 新建项目</button>
+          <button className={studioView === "write" ? "active" : ""} type="button" onClick={() => setStudioView("write")} disabled={!project}><PenLine size={15} /> 正文编辑</button>
+          <button className={studioView === "plan" ? "active" : ""} type="button" onClick={() => setStudioView("plan")} disabled={!project}><FileText size={15} /> 规划</button>
+          <button className={studioView === "memory" ? "active" : ""} type="button" onClick={() => setStudioView("memory")} disabled={!project}><Network size={15} /> 记忆与质检</button>
+        </div>
+        <label className="studioProjectSelect">
+          <span>当前项目</span>
+          <select
+            value={selectedProjectId ?? ""}
+            onChange={(event) => {
+              if (!event.target.value) return;
+              setSelectedProjectId(Number(event.target.value));
+              setStudioView("write");
+            }}
+          >
+            <option value="">选择项目</option>
+            {projects.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="panel studioCreatePanel">
         <div className="panelHead">
           <h2>项目</h2>
           <span className="muted">{projects.length} 个</span>
@@ -2781,11 +2914,18 @@ function StudioPanel({
 
         <section className="workflowBox">
           <div className="workflowHead">
-            <h3>创作流水线</h3>
+            <h3>项目创建向导</h3>
             <span>{chapterCount}章 · {avgChapterWords}字/章</span>
           </div>
+          <div className="creationSteps" role="tablist" aria-label="项目创建步骤">
+            {["灵感", "世界与文风", "Skill", "大纲参数"].map((label, index) => (
+              <button className={creationStep === index + 1 ? "active" : ""} type="button" key={label} onClick={() => setCreationStep(index + 1)}>
+                <span>{index + 1}</span>{label}
+              </button>
+            ))}
+          </div>
 
-          <div className="workflowStep">
+          <div className="workflowStep" hidden={creationStep !== 1}>
             <span className="stepBadge">1</span>
             <div>
               <h3>灵感输入</h3>
@@ -2816,7 +2956,7 @@ function StudioPanel({
             </div>
           </div>
 
-          <div className="workflowStep">
+          <div className="workflowStep" hidden={creationStep !== 2}>
             <span className="stepBadge">2</span>
             <div>
               <h3>世界与文风</h3>
@@ -2842,7 +2982,7 @@ function StudioPanel({
             </div>
           </div>
 
-          <div className="workflowStep">
+          <div className="workflowStep" hidden={creationStep !== 3}>
             <span className="stepBadge">3</span>
             <div>
               <h3>模板与文风库</h3>
@@ -2886,7 +3026,7 @@ function StudioPanel({
             </div>
           </div>
 
-          <div className="workflowStep">
+          <div className="workflowStep" hidden={creationStep !== 4}>
             <span className="stepBadge">4</span>
             <div>
               <h3>大纲参数</h3>
@@ -2943,11 +3083,9 @@ function StudioPanel({
             </div>
           </div>
         </section>
-
-        <WritingWorkflowReference />
       </div>
 
-      <div className="panel wide">
+      <div className="panel wide studioProjectPanel">
         {project ? (
           <>
             <div className="panelHead projectHead">
@@ -2973,6 +3111,7 @@ function StudioPanel({
                 </button>
               </div>
             </div>
+            <section className="studioPlanningView">
             <MarathonControl
               job={marathonJob}
               board={board}
@@ -3008,6 +3147,8 @@ function StudioPanel({
             </div>
             <MarketPanel market={market} />
             <BoardPanel board={board} />
+            </section>
+            <section className="studioMemoryView">
             {qualityDebt && (
               <section className="qualityDebtBand" aria-label="质量债务">
                 <div>
@@ -3069,6 +3210,8 @@ function StudioPanel({
                 {!memoryHits.length && <span className="muted">可按人物、道具、伏笔、章节事件检索项目记忆。</span>}
               </div>
             </section>
+            </section>
+            <section className="studioWritingView">
             <div className="chapterTools">
               {detail?.chapter_window && (
                 <span className="muted chapterWindowStat">
@@ -3142,6 +3285,29 @@ function StudioPanel({
                 <Trash2 size={16} />
               </button>
             </div>
+            <div className="chapterWorkspace">
+            <aside className="chapterNavigator" aria-label="章节导航">
+              <div className="chapterNavigatorHead">
+                <h3>章节</h3>
+                <div>
+                  <button className="iconButton" type="button" title="上一章" onClick={() => setChapterNo(Math.max(1, chapterNo - 1))}><ChevronLeft size={15} /></button>
+                  <button className="iconButton" type="button" title="下一章" onClick={() => setChapterNo(chapterNo + 1)}><ChevronRight size={15} /></button>
+                </div>
+              </div>
+              <div className="chapterNavList">
+                {chapterNumbers.map((number) => {
+                  const plan = (detail?.plans ?? []).find((item) => item.chapter_no === number);
+                  const draft = (detail?.drafts ?? []).filter((item) => item.chapter_no === number).sort((a, b) => b.version - a.version)[0];
+                  return (
+                    <button className={chapterNo === number ? "active" : ""} type="button" key={number} onClick={() => setChapterNo(number)}>
+                      <span>第 {number} 章</span>
+                      <strong>{draft?.title || plan?.title || "未命名"}</strong>
+                      <small>{draft ? `${draft.word_count} 字 · v${draft.version}` : plan ? plan.status : "未规划"}</small>
+                    </button>
+                  );
+                })}
+              </div>
+            </aside>
             <section className="chapterDesk">
               <div className="deskHeader">
                 <h3>第{chapterNo}章编辑台</h3>
@@ -3211,20 +3377,64 @@ function StudioPanel({
                   保存并质检
                 </button>
               </div>
-              {selectedReport && <JsonBlock title="本章AI分析" data={selectedReport.report} />}
             </section>
+            <aside className="chapterContextRail" aria-label="本章上下文与质检">
+              <section>
+                <div className="contextRailHead"><span>本章状态</span><strong>{selectedReport?.score ?? "--"} 分</strong></div>
+                <dl>
+                  <div><dt>场景卡</dt><dd>{selectedScenes.length}</dd></div>
+                  <div><dt>事实记忆</dt><dd>{memory?.facts.length ?? 0}</dd></div>
+                  <div><dt>开放伏笔</dt><dd>{memory?.clues.filter((item) => String(item.status).toLowerCase() !== "closed").length ?? 0}</dd></div>
+                  <div><dt>上下文</dt><dd>{context?.compiled_context ? `${context.compiled_context.estimated_tokens} token` : "未编译"}</dd></div>
+                </dl>
+              </section>
+              <section>
+                <h3>质检问题</h3>
+                <ul>
+                  {toTextList(selectedReport?.report?.issues).slice(0, 6).map((item) => <li key={item}>{item}</li>)}
+                  {!toTextList(selectedReport?.report?.issues).length && <li className="muted">当前版本没有记录问题。</li>}
+                </ul>
+              </section>
+              <section>
+                <h3>修订建议</h3>
+                <ul>
+                  {toTextList(selectedReport?.report?.suggestions).slice(0, 6).map((item) => <li key={item}>{item}</li>)}
+                  {!toTextList(selectedReport?.report?.suggestions).length && <li className="muted">生成质检后显示建议。</li>}
+                </ul>
+              </section>
+              {context?.compiled_context && (
+                <section>
+                  <h3>取材预算</h3>
+                  <dl>
+                    <div><dt>预算</dt><dd>{context.compiled_context.token_budget}</dd></div>
+                    <div><dt>预计</dt><dd>{context.compiled_context.estimated_tokens}</dd></div>
+                    <div><dt>已选资料</dt><dd>{context.compiled_context.manifest.filter((item) => item.included).length}</dd></div>
+                    <div><dt>裁剪</dt><dd>{context.compiled_context.truncated ? "是" : "否"}</dd></div>
+                  </dl>
+                </section>
+              )}
+            </aside>
+            </div>
+            </section>
+            <section className="studioPlanningView">
             <div className="columns twoCols">
               <MiniTable title="故事线" rows={detail?.arcs ?? []} fields={["arc_type", "title", "chapter_start", "chapter_end", "payoff"]} />
               <MiniTable title="场景卡" rows={(detail?.scenes ?? []).slice(-16)} fields={["chapter_no", "scene_index", "title", "outcome", "status"]} />
             </div>
+            </section>
+            <section className="studioMemoryView">
             <div className="columns twoCols">
               <MiniTable title="人物" rows={detail?.characters ?? []} fields={["name", "role", "state"]} />
               <MiniTable title="关系" rows={detail?.relations ?? []} fields={["source_name", "relation_type", "target_name"]} />
             </div>
+            </section>
+            <section className="studioPlanningView">
             <div className="columns twoCols">
               <MiniTable title="章纲" rows={detail?.plans ?? []} fields={["chapter_no", "title", "status"]} />
               <MiniTable title="草稿" rows={detail?.drafts ?? []} fields={["chapter_no", "title", "word_count", "version"]} />
             </div>
+            </section>
+            <section className="studioMemoryView">
             {memory && (
               <div className="columns twoCols">
                 <MiniTable title="事实账本" rows={memory.facts.slice(-12)} fields={["chapter_no", "fact_type", "content"]} />
@@ -3242,7 +3452,7 @@ function StudioPanel({
                 <MiniTable title="上下文取材清单" rows={context.compiled_context.manifest} fields={["name", "included_chars", "priority", "truncated"]} />
               </div>
             )}
-            {context && <JsonBlock title={`第${context.chapter_no}章上下文包`} data={contextDisplayData(context)} />}
+            </section>
           </>
         ) : (
           <Empty text="创建或选择写作项目。" />
@@ -3348,6 +3558,41 @@ function BookStyleOverview({ data }: { data: Record<string, unknown> }) {
         </div>
       </section>
     </>
+  );
+}
+
+function BookStyleSkill({ data, profile }: { data: Record<string, unknown>; profile?: StyleProfile }) {
+  const authorStyle = (data.author_style ?? {}) as Record<string, unknown>;
+  const reusableSkill = (data.reusable_skill ?? {}) as Record<string, unknown>;
+  const strategy = (data.analysis_strategy ?? {}) as Record<string, unknown>;
+  const hasData = Boolean(profile || Object.keys(authorStyle).length || Object.keys(reusableSkill).length);
+  if (!hasData) return <Empty text="当前分析版本尚未产出文风 Skill。" />;
+  return (
+    <section className="styleSkillView">
+      <div className="styleSkillMeta">
+        <span><small>分析模式</small><strong>{String(strategy.mode ?? "未记录")}</strong></span>
+        <span><small>节奏</small><strong>{profile?.pacing || String(authorStyle.pacing ?? "未提炼")}</strong></span>
+        <span><small>叙述声音</small><strong>{profile?.tone || String(authorStyle.voice ?? "未提炼")}</strong></span>
+        <span><small>句式</small><strong>{profile?.sentence || String(authorStyle.narration ?? "未提炼")}</strong></span>
+      </div>
+      <div className="styleSkillGrid">
+        <SignalList title="章节钩子" items={profile?.hooks ?? toTextList(authorStyle.signature_moves)} />
+        <SignalList title="冲突组织" items={profile?.conflicts ?? []} />
+        <SignalList title="读者奖励" items={profile?.reader_rewards ?? []} />
+        <SignalList title="写作方法" items={profile?.lessons ?? toTextList(reusableSkill.steps)} />
+      </div>
+      <div className="skillDefinition">
+        <div><span>Skill 名称</span><strong>{String(reusableSkill.name ?? "未命名文风 Skill")}</strong></div>
+        <div><span>适用场景</span><p>{String(reusableSkill.use_when ?? "未记录")}</p></div>
+        <div><span>避免事项</span><p>{toTextList(reusableSkill.avoid).join("；") || "未记录"}</p></div>
+      </div>
+      {!!String(reusableSkill.prompt_template ?? "").trim() && (
+        <details className="skillPromptDisclosure">
+          <summary>提示词模板</summary>
+          <p>{String(reusableSkill.prompt_template)}</p>
+        </details>
+      )}
+    </section>
   );
 }
 
@@ -3805,6 +4050,19 @@ function formatBytes(value: number) {
   return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
+function providerSuccessRate(metrics: SystemMetrics | null, status: LlmStatus | null) {
+  const requests = metrics?.provider.request_count ?? status?.provider_metrics?.request_count ?? 0;
+  const failures = metrics?.provider.failure_count ?? status?.provider_metrics?.failure_count ?? 0;
+  return requests ? Math.max(0, Math.round(((requests - failures) / requests) * 100)) : 0;
+}
+
+function formatProviderRequestTime(metrics: SystemMetrics | null, status: LlmStatus | null) {
+  const value = metrics?.provider.last_request?.at ?? status?.provider_metrics?.last_request?.at;
+  if (!value) return "--";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "--" : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 function MiniTable({ title, rows, fields }: { title: string; rows: Array<Record<string, unknown>>; fields: string[] }) {
   return (
     <section className="mini">
@@ -3890,4 +4148,19 @@ function tabSubtitle(tab: Tab) {
   }[tab];
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 2000,
+      refetchOnWindowFocus: false
+    }
+  }
+});
+
+createRoot(document.getElementById("root")!).render(
+  <BrowserRouter>
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>
+  </BrowserRouter>
+);

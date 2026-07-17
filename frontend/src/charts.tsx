@@ -1,27 +1,78 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import ReactEChartsCore from 'echarts-for-react/lib/core';
 import echarts from './echarts-core';
 
 // 包一层，固定使用按需引入的 echarts 核心实例
 function ReactECharts(props: { option: any; style?: React.CSSProperties }) {
-  return <ReactEChartsCore echarts={echarts} option={props.option} style={props.style} />;
+  const [dark, setDark] = useState(() => Boolean(document.querySelector('.theme-nocturne')));
+  useEffect(() => {
+    const app = document.querySelector('.app');
+    if (!app) return;
+    const update = () => setDark(app.classList.contains('theme-nocturne'));
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(app, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+  const themedOption = useMemo(() => applyChartTheme(props.option, dark), [props.option, dark]);
+  return <ReactEChartsCore echarts={echarts} option={themedOption} notMerge style={props.style} />;
 }
 
 // 统一的颜色主题
 const CHART_COLORS = [
-  '#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de',
-  '#3ba272', '#fc8452', '#9a60b4', '#ea7ccc', '#d87a80',
-  '#8d98b3', '#e5cf0d', '#97b552', '#95706d', '#dc69aa'
+  '#0072b2', '#009e73', '#e69f00', '#d55e00', '#cc79a7',
+  '#56b4e9', '#7b8cde', '#8f6fbd', '#4f9d8d', '#c9853b'
 ];
 
 const CHART_THEME = {
   textStyle: {
-    fontFamily: 'system-ui, -apple-system, sans-serif'
+    fontFamily: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif'
   },
   animation: true,
   animationDuration: 800,
   animationEasing: 'cubicOut'
 };
+
+function applyChartTheme(option: any, dark: boolean) {
+  const text = dark ? '#edf2f7' : '#26312c';
+  const muted = dark ? '#9ba9b8' : '#667166';
+  const border = dark ? '#344150' : '#d8d0c1';
+  const split = dark ? 'rgba(155, 169, 184, 0.16)' : 'rgba(102, 113, 102, 0.14)';
+  const axis = (value: any) => value ? {
+    ...value,
+    axisLabel: { ...value.axisLabel, color: muted, fontFamily: CHART_THEME.textStyle.fontFamily },
+    nameTextStyle: { ...value.nameTextStyle, color: muted, fontFamily: CHART_THEME.textStyle.fontFamily },
+    axisLine: { ...value.axisLine, lineStyle: { ...value.axisLine?.lineStyle, color: border } },
+    splitLine: { ...value.splitLine, lineStyle: { ...value.splitLine?.lineStyle, color: split } }
+  } : value;
+  const mapAxis = (value: any) => Array.isArray(value) ? value.map(axis) : axis(value);
+  const radar = option.radar ? {
+    ...option.radar,
+    axisName: { ...option.radar.axisName, color: muted, fontFamily: CHART_THEME.textStyle.fontFamily },
+    name: {
+      ...option.radar.name,
+      textStyle: { ...option.radar.name?.textStyle, color: muted, fontFamily: CHART_THEME.textStyle.fontFamily }
+    },
+    splitLine: { ...option.radar.splitLine, lineStyle: { ...option.radar.splitLine?.lineStyle, color: split } }
+  } : undefined;
+  return {
+    ...option,
+    backgroundColor: 'transparent',
+    textStyle: { ...option.textStyle, color: text, fontFamily: CHART_THEME.textStyle.fontFamily },
+    title: option.title ? { ...option.title, textStyle: { ...option.title.textStyle, color: text, fontFamily: CHART_THEME.textStyle.fontFamily } } : undefined,
+    legend: option.legend ? { ...option.legend, textStyle: { ...option.legend.textStyle, color: muted, fontFamily: CHART_THEME.textStyle.fontFamily } } : undefined,
+    xAxis: mapAxis(option.xAxis),
+    yAxis: mapAxis(option.yAxis),
+    radar,
+    series: Array.isArray(option.series) ? option.series.map((series: any) => ({
+      ...series,
+      label: series.label ? {
+        ...series.label,
+        color: typeof series.label.color === 'string' && series.label.color.startsWith('var(') ? muted : series.label.color
+      } : series.label
+    })) : option.series
+  };
+}
 
 // ===== 平台分布饼图 =====
 interface PlatformDistributionProps {
@@ -53,29 +104,32 @@ export function PlatformDistributionChart({ data }: PlatformDistributionProps) {
     },
     legend: {
       orient: 'vertical',
-      right: 20,
+      right: 8,
       top: 'center',
-      textStyle: { fontSize: 12 },
+      itemWidth: 12,
+      itemHeight: 8,
+      textStyle: { fontSize: 11 },
       formatter: (name: string) => {
         const item = data.find(d => d.name === name);
-        return item ? `${name} (${item.count})` : name;
+        const compactName = name.length > 8 ? `${name.slice(0, 8)}...` : name;
+        return item ? `${compactName} (${item.count})` : compactName;
       }
     },
     series: [{
       name: '平台分布',
       type: 'pie',
-      radius: ['45%', '75%'],
-      center: ['35%', '55%'],
+      radius: ['42%', '70%'],
+      center: ['31%', '55%'],
       itemStyle: {
-        borderRadius: 10,
-        borderColor: '#fff',
-        borderWidth: 3
+        borderRadius: 3,
+        borderWidth: 1
       },
       label: {
-        show: true,
+        show: data.length <= 6,
         formatter: '{b}\n{d}%',
         fontSize: 11
       },
+      labelLine: { show: data.length <= 6 },
       emphasis: {
         label: { fontSize: 14, fontWeight: 'bold' },
         itemStyle: { shadowBlur: 20, shadowColor: 'rgba(0, 0, 0, 0.5)' }
@@ -210,15 +264,8 @@ export function KeywordCloudChart({ keywords }: KeywordCloudProps) {
       type: 'bar',
       data: keywords.map(k => k.count).reverse(),
       itemStyle: {
-        borderRadius: [0, 5, 5, 0],
-        color: {
-          type: 'linear',
-          x: 0, y: 0, x2: 1, y2: 0,
-          colorStops: [
-            { offset: 0, color: CHART_COLORS[0] },
-            { offset: 1, color: CHART_COLORS[4] }
-          ]
-        }
+        borderRadius: [0, 3, 3, 0],
+        color: CHART_COLORS[0]
       },
       emphasis: {
         itemStyle: { shadowBlur: 10, shadowColor: 'rgba(0, 0, 0, 0.5)' }
@@ -373,14 +420,8 @@ export function TrendLineChart({ xAxis, series }: TrendLineProps) {
         color: CHART_COLORS[index % CHART_COLORS.length]
       },
       areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0, y: 0, x2: 0, y2: 1,
-          colorStops: [
-            { offset: 0, color: CHART_COLORS[index % CHART_COLORS.length] + '40' },
-            { offset: 1, color: CHART_COLORS[index % CHART_COLORS.length] + '05' }
-          ]
-        }
+        color: CHART_COLORS[index % CHART_COLORS.length],
+        opacity: 0.12
       },
       emphasis: {
         focus: 'series',
@@ -471,7 +512,12 @@ export function DistributionBarChart({ categories, counts, title = '类型热度
       type: 'category',
       data: categories,
       axisLine: { lineStyle: { color: 'rgba(128, 128, 128, 0.3)' } },
-      axisLabel: { fontSize: 11, rotate: 30 }
+      axisLabel: {
+        fontSize: 10,
+        interval: 0,
+        rotate: 35,
+        formatter: (value: string) => value.length > 7 ? `${value.slice(0, 7)}...` : value
+      }
     },
     yAxis: {
       type: 'value',
@@ -483,15 +529,8 @@ export function DistributionBarChart({ categories, counts, title = '类型热度
       data: counts.map((count, index) => ({
         value: count,
         itemStyle: {
-          color: {
-            type: 'linear',
-            x: 0, y: 0, x2: 0, y2: 1,
-            colorStops: [
-              { offset: 0, color: CHART_COLORS[index % CHART_COLORS.length] },
-              { offset: 1, color: CHART_COLORS[index % CHART_COLORS.length] + '80' }
-            ]
-          },
-          borderRadius: [5, 5, 0, 0]
+          color: CHART_COLORS[index % CHART_COLORS.length],
+          borderRadius: [3, 3, 0, 0]
         }
       })),
       emphasis: {
