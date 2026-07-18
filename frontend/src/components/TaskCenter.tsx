@@ -5,6 +5,7 @@ import { formatHeartbeat, formatInteger, jobStatusLabel, jobTypeLabel } from "./
 
 export type TaskJob = {
   job: Job;
+  title?: string;
   onCancel: () => void;
   onRetry: () => void;
 };
@@ -38,7 +39,7 @@ export function TaskCenter({
     + analyses.filter(({ run }) => run.status === "running").length;
   const failedCount = visibleJobs.filter(({ job }) => ["failed", "interrupted"].includes(job.status)).length
     + analyses.filter(({ run }) => run.status === "failed").length;
-  const lead = visibleJobs.find(({ job }) => !terminalStates.has(job.status))?.job;
+  const lead = visibleJobs.find(({ job }) => !terminalStates.has(job.status));
 
   useEffect(() => {
     window.localStorage.setItem("booker:task-center", expanded ? "open" : "closed");
@@ -52,7 +53,7 @@ export function TaskCenter({
           <strong>任务中心</strong>
           <small>
             {lead
-              ? `${jobTypeLabel(lead.job_type)} · ${lead.message}`
+              ? `${lead.title || jobTypeLabel(lead.job.job_type)} · ${lead.job.message}`
               : activeCount
                 ? `${activeCount} 个任务正在运行`
                 : "当前没有运行中的长任务"}
@@ -68,10 +69,10 @@ export function TaskCenter({
 
       {expanded && (
         <div className="taskCenterBody">
-          {visibleJobs.map(({ job, onCancel, onRetry }) => (
+          {visibleJobs.map(({ job, title, onCancel, onRetry }) => (
             <article className={`taskCenterRow status-${job.status}`} key={job.id}>
               <div className="taskIdentity">
-                <strong>{jobTypeLabel(job.job_type)}</strong>
+                <strong>{jobTypeLabel(job.job_type)}{title ? ` · ${title}` : ""}</strong>
                 <span>{jobStatusLabel(job.status)} · 心跳 {formatHeartbeat(job.heartbeat_at)}</span>
               </div>
               <div className="taskProgress">

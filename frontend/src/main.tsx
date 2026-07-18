@@ -35,7 +35,7 @@ import {
 import { api } from "./api";
 import type { AnalysisRun, Book, BookSearchHit, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchHit, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendOverview, TrendSnapshot } from "./types";
 import { PlatformDistributionChart, CategoryRadarChart, KeywordCloudChart, CategoryPlatformHeatmap, TrendLineChart, DistributionBarChart } from "./charts";
-import { MarathonControl, formatInteger } from "./components/JobStatus";
+import { MarathonControl, formatInteger, jobStatusLabel } from "./components/JobStatus";
 import { AppShell } from "./components/AppShell";
 import { WorkspaceTabs } from "./components/WorkspaceTabs";
 import { ObjectiveEvidence, InsufficientEvidence, buildTrendEvidence } from "./features/trends/ObjectiveEvidence";
@@ -318,7 +318,10 @@ function App() {
   const [presets, setPresets] = useState<NovelPreset[]>([]);
   const [selectedBookId, setSelectedBookId] = useState<number | null>(null);
   const [selectedTrendId, setSelectedTrendId] = useState<number | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(() => {
+    const value = Number(searchParams.get("project") || 0);
+    return Number.isInteger(value) && value > 0 ? value : null;
+  });
   const [bookDetail, setBookDetail] = useState<Record<string, unknown> | null>(null);
   const [bookGraph, setBookGraph] = useState<LogicGraph | null>(null);
   const [trendDetail, setTrendDetail] = useState<TrendSnapshot | null>(null);
@@ -346,13 +349,35 @@ function App() {
   const marathonJobs = useQuery({
     queryKey: ["project-marathons", projects.map((item) => item.id).join(",")],
     queryFn: async () => {
-      const values = await Promise.all(projects.map((item) => api.projectMarathon(item.id)));
-      return values.filter(Boolean) as Job[];
+      return Promise.all(
+        projects.map(async (item) => ({
+          projectId: item.id,
+          job: await api.projectMarathon(item.id)
+        }))
+      );
     },
     enabled: !previewMode && projects.length > 0,
     refetchInterval: 5000,
     retry: 0
   });
+
+  const selectProject = (projectId: number) => {
+    if (projectId !== selectedProjectId) {
+      setProjectDetail(null);
+      setProjectGraph(null);
+      setMarket(null);
+      setBoard(null);
+      setCharacterTasks(null);
+      setQualityDebt(null);
+      setAudit(null);
+      setMarathonJob(null);
+    }
+    setSelectedProjectId(projectId);
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", "studio");
+    next.set("project", String(projectId));
+    setSearchParams(next, { replace: true });
+  };
   const bookAnalysisRuns = useQuery({
     queryKey: ["book-analysis-runs", books.map((item) => `${item.id}:${item.active_analysis_run_id ?? ""}`).join(",")],
     queryFn: async () => {
@@ -405,7 +430,10 @@ function App() {
     }
     if (projectsResult.status === "fulfilled") {
       setProjects(projectsResult.value);
-      if (!selectedProjectId && projectsResult.value[0]) setSelectedProjectId(projectsResult.value[0].id);
+      setSelectedProjectId((current) => {
+        if (current && projectsResult.value.some((item) => item.id === current)) return current;
+        return projectsResult.value[0]?.id ?? null;
+      });
     }
     if (presetsResult.status === "fulfilled") setPresets(presetsResult.value);
     if (llmResult.status === "fulfilled") setLlm(llmResult.value);
@@ -419,6 +447,30 @@ function App() {
   useEffect(() => {
     refresh().catch((err) => setError(err.message));
   }, []);
+
+  useEffect(() => {
+    if (previewMode || tab !== "studio") return;
+    let disposed = false;
+    const syncProjects = async () => {
+      try {
+        const nextProjects = await api.projects();
+        if (disposed) return;
+        setProjects(nextProjects);
+        setSelectedProjectId((current) => {
+          if (current && nextProjects.some((item) => item.id === current)) return current;
+          return nextProjects[0]?.id ?? null;
+        });
+      } catch (err) {
+        if (!disposed) setError(err instanceof Error ? err.message : String(err));
+      }
+    };
+    void syncProjects();
+    const timer = window.setInterval(syncProjects, 5000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [previewMode, tab]);
 
   useEffect(() => {
     if (!selectedBookId) return;
@@ -441,7 +493,10 @@ function App() {
   }, [previewMode, selectedTrendId, trends]);
 
   useEffect(() => {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId) {
+      setProjectDetail(null);
+      return;
+    }
     if (previewMode) {
       setProjectDetail({
         project: demoProject,
@@ -460,13 +515,31 @@ function App() {
       setQualityDebt(null);
       return;
     }
-    api.project(selectedProjectId).then(setProjectDetail).catch((err) => setError(err.message));
-    api.projectGraph(selectedProjectId).then(setProjectGraph).catch(() => setProjectGraph(null));
-    api.market(selectedProjectId, selectedTrendId).then(setMarket).catch(() => setMarket(null));
-    api.board(selectedProjectId).then(setBoard).catch(() => setBoard(null));
-    api.characterTasks(selectedProjectId).then(setCharacterTasks).catch(() => setCharacterTasks(null));
-    api.qualityDebt(selectedProjectId).then(setQualityDebt).catch(() => setQualityDebt(null));
-  }, [previewMode, selectedProjectId, selectedTrendId, projects]);
+    let disposed = false;
+    setProjectDetail(null);
+    const loadProject = async () => {
+      const [detailResult, graphResult, marketResult, boardResult, tasksResult, debtResult] = await Promise.allSettled([
+        api.project(selectedProjectId),
+        api.projectGraph(selectedProjectId),
+        api.market(selectedProjectId, selectedTrendId),
+        api.board(selectedProjectId),
+        api.characterTasks(selectedProjectId),
+        api.qualityDebt(selectedProjectId)
+      ] as const);
+      if (disposed) return;
+      if (detailResult.status === "fulfilled") setProjectDetail(detailResult.value);
+      else setError(detailResult.reason instanceof Error ? detailResult.reason.message : String(detailResult.reason));
+      setProjectGraph(graphResult.status === "fulfilled" ? graphResult.value : null);
+      setMarket(marketResult.status === "fulfilled" ? marketResult.value : null);
+      setBoard(boardResult.status === "fulfilled" ? boardResult.value : null);
+      setCharacterTasks(tasksResult.status === "fulfilled" ? tasksResult.value : null);
+      setQualityDebt(debtResult.status === "fulfilled" ? debtResult.value : null);
+    };
+    void loadProject();
+    return () => {
+      disposed = true;
+    };
+  }, [previewMode, selectedProjectId, selectedTrendId]);
 
   useEffect(() => {
     if (previewMode || !selectedProjectId) {
@@ -474,15 +547,19 @@ function App() {
       return;
     }
     let disposed = false;
-    api.projectMarathon(selectedProjectId)
-      .then((next) => {
+    const syncMarathon = async () => {
+      try {
+        const next = await api.projectMarathon(selectedProjectId);
         if (!disposed) setMarathonJob(next);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!disposed) setError(err instanceof Error ? err.message : String(err));
-      });
+      }
+    };
+    void syncMarathon();
+    const timer = window.setInterval(syncMarathon, 5000);
     return () => {
       disposed = true;
+      window.clearInterval(timer);
     };
   }, [previewMode, selectedProjectId]);
 
@@ -497,7 +574,7 @@ function App() {
           ? Number((next.result.project as Record<string, unknown>).id ?? 0)
           : 0;
         if (job.job_type === "auto_write" && projectId) {
-          setSelectedProjectId(projectId);
+          selectProject(projectId);
         }
           await refresh();
         }
@@ -589,7 +666,7 @@ function App() {
   const activeAnalysisRun = bookAnalysisRuns.data?.find((item) => item.run.status === "running")?.run
     ?? selectedAnalysisRuns.find((item) => item.status === "running");
   const taskMarathons = Array.from(new Map(
-    ([marathonJob, ...(marathonJobs.data ?? [])].filter(Boolean) as Job[]).map((item) => [item.id, item])
+    ([marathonJob, ...(marathonJobs.data ?? []).map((item) => item.job)].filter(Boolean) as Job[]).map((item) => [item.id, item])
   ).values());
   const dashboardJobs = Array.from(new Map(
     ([job, ...taskMarathons].filter(Boolean) as Job[]).map((item) => [item.id, item])
@@ -623,14 +700,18 @@ function App() {
         }] : []),
         ...(marathonJob && marathonJob.id !== job?.id ? [{
           job: marathonJob,
+          title: projects.find((item) => item.id === selectedProjectId)?.title,
           onCancel: () => { void run("取消长篇任务", () => api.cancelJob(marathonJob.id), setMarathonJob); },
           onRetry: () => { void run("重试长篇任务", () => api.retryJob(marathonJob.id), setMarathonJob); }
         }] : []),
-        ...(marathonJobs.data ?? []).filter((item) => item.id !== marathonJob?.id && item.id !== job?.id).map((item) => ({
-          job: item,
-          onCancel: () => { void run("取消长篇任务", () => api.cancelJob(item.id)); },
-          onRetry: () => { void run("重试长篇任务", () => api.retryJob(item.id)); }
-        }))
+        ...(marathonJobs.data ?? [])
+          .filter((item) => item.job && item.job.id !== marathonJob?.id && item.job.id !== job?.id)
+          .map((item) => ({
+            job: item.job as Job,
+            title: projects.find((project) => project.id === item.projectId)?.title,
+            onCancel: () => { void run("取消长篇任务", () => api.cancelJob((item.job as Job).id)); },
+            onRetry: () => { void run("重试长篇任务", () => api.retryJob((item.job as Job).id)); }
+          }))
       ]}
       analyses={bookAnalysisRuns.data ?? (activeAnalysisRun && activeBook ? [{ run: activeAnalysisRun, title: activeBook.title }] : [])}
       onNavigate={selectTab}
@@ -698,7 +779,9 @@ function App() {
             presets={presets}
             projects={projects}
             selectedProjectId={selectedProjectId}
-            setSelectedProjectId={setSelectedProjectId}
+            setSelectedProjectId={selectProject}
+            projectJobs={marathonJobs.data ?? []}
+            defaultModel={llm?.chat_model ?? "默认模型"}
             detail={projectDetail}
             graph={projectGraph}
             market={market}
@@ -707,13 +790,13 @@ function App() {
             qualityDebt={qualityDebt}
             marathonJob={marathonJob}
             onLoadChapter={loadProjectChapter}
-            onCreate={(payload) => run("创建项目", () => api.createProject(payload), (project) => setSelectedProjectId(project.id))}
+            onCreate={(payload) => run("创建项目", () => api.createProject(payload), (project) => selectProject(project.id))}
             onPolishMaterial={(payload) => run("优化扩展素材", () => api.polishMaterial(payload))}
             onMaterialPlan={(payload) =>
-              run("素材规划项目", () => api.createProjectFromMaterial(payload), (project) => setSelectedProjectId(project.id))
+              run("素材规划项目", () => api.createProjectFromMaterial(payload), (project) => selectProject(project.id))
             }
             onBible={(projectId, trendId, extra, presetId) =>
-              run("生成创作圣经", () => api.bibleWithPreset(projectId, trendId || undefined, extra, presetId), (project) => setSelectedProjectId(project.id))
+              run("生成创作圣经", () => api.bibleWithPreset(projectId, trendId || undefined, extra, presetId), (project) => selectProject(project.id))
             }
             onPlan={(projectId, chapterNo, direction) =>
               run("生成章纲", () => api.chapterPlan(projectId, chapterNo, direction), () => api.project(projectId).then(setProjectDetail))
@@ -2609,6 +2692,8 @@ function StudioPanel({
   projects,
   selectedProjectId,
   setSelectedProjectId,
+  projectJobs,
+  defaultModel,
   detail,
   graph,
   market,
@@ -2644,6 +2729,8 @@ function StudioPanel({
   projects: Project[];
   selectedProjectId: number | null;
   setSelectedProjectId: (id: number) => void;
+  projectJobs: Array<{ projectId: number; job: Job | null }>;
+  defaultModel: string;
   detail: ProjectDetail | null;
   graph: LogicGraph | null;
   market: MarketReference | null;
@@ -2745,6 +2832,7 @@ function StudioPanel({
   const [draftEdit, setDraftEdit] = useState({ title: "", content: "", summary: "" });
   const [studioView, setStudioView] = useState<"create" | "write" | "plan" | "memory">("write");
   const [creationStep, setCreationStep] = useState(1);
+  const [projectFilter, setProjectFilter] = useState("");
   const project = detail?.project;
   const isPreviewProject = project?.status === "preview";
   const selectedPlan = (detail?.plans ?? []).find((plan) => plan.chapter_no === chapterNo);
@@ -2780,6 +2868,20 @@ function StudioPanel({
   ].filter(Boolean).join("\n");
   const marathonCheckpoint = marathonJob?.checkpoint ?? {};
   const marathonActive = Boolean(marathonJob && ["queued", "running"].includes(marathonJob.status));
+  const projectJobMap = useMemo(
+    () => new Map(projectJobs.filter((item) => item.job).map((item) => [item.projectId, item.job as Job])),
+    [projectJobs]
+  );
+  const visibleProjects = useMemo(() => {
+    const query = projectFilter.trim().toLocaleLowerCase("zh-CN");
+    return [...projects]
+      .filter((item) => !query || `${item.title} ${item.genre} ${item.status}`.toLocaleLowerCase("zh-CN").includes(query))
+      .sort((left, right) => {
+        const leftActive = ["queued", "running"].includes(projectJobMap.get(left.id)?.status ?? "") ? 1 : 0;
+        const rightActive = ["queued", "running"].includes(projectJobMap.get(right.id)?.status ?? "") ? 1 : 0;
+        return rightActive - leftActive || right.id - left.id;
+      });
+  }, [projectFilter, projectJobMap, projects]);
   const loadedChapterKey = `${selectedPlan?.id ?? 0}:${selectedDraft?.id ?? 0}:${selectedReport?.id ?? 0}:${selectedScenes.length}`;
   const materialPayload = () => ({
     material: [
@@ -2819,6 +2921,16 @@ function StudioPanel({
       taboo: mergeText(form.taboo ?? "", selectedPreset.taboo ?? "")
     });
   };
+
+  useEffect(() => {
+    if (!project?.id) return;
+    setChapterNo(Math.max(1, Number(detail?.chapter_window?.latest || 1)));
+    setContext(null);
+    setMemoryHits([]);
+    setMemoryQuery("");
+    setDirection("");
+    setViewDraftId(null);
+  }, [project?.id]);
 
   useEffect(() => {
     if (!project?.id) return;
@@ -2873,6 +2985,11 @@ function StudioPanel({
     });
   }, [selectedDraft?.id, selectedDraft?.title, selectedDraft?.content, selectedDraft?.summary, selectedPlan?.title, chapterNo]);
 
+  const openProject = (projectId: number) => {
+    setSelectedProjectId(projectId);
+    setStudioView("write");
+  };
+
   return (
     <section className={`grid studio studio-${studioView}`}>
       <div className="studioModeBar">
@@ -2888,8 +3005,7 @@ function StudioPanel({
             value={selectedProjectId ?? ""}
             onChange={(event) => {
               if (!event.target.value) return;
-              setSelectedProjectId(Number(event.target.value));
-              setStudioView("write");
+              openProject(Number(event.target.value));
             }}
           >
             <option value="">选择项目</option>
@@ -2897,21 +3013,59 @@ function StudioPanel({
           </select>
         </label>
       </div>
+      <aside className="studioProjectRail" aria-label="项目导航">
+        <div className="studioProjectRailHead">
+          <div>
+            <strong>项目</strong>
+            <span>{projects.length} 个</span>
+          </div>
+          <button className="iconButton" type="button" title="新建项目" onClick={() => setStudioView("create")}>
+            <Wand2 size={16} />
+          </button>
+        </div>
+        <label className="studioProjectSearch">
+          <Search size={14} />
+          <input
+            aria-label="搜索项目"
+            value={projectFilter}
+            onChange={(event) => setProjectFilter(event.target.value)}
+            placeholder="搜索项目"
+          />
+        </label>
+        <div className="studioProjectList">
+          {visibleProjects.map((item) => {
+            const itemJob = projectJobMap.get(item.id);
+            const completed = Number(itemJob?.checkpoint?.completed_chapters ?? 0);
+            const words = Number(itemJob?.checkpoint?.total_words ?? 0);
+            const status = itemJob?.status ?? item.status;
+            return (
+              <button
+                aria-current={selectedProjectId === item.id ? "page" : undefined}
+                className={selectedProjectId === item.id ? "studioProjectItem active" : "studioProjectItem"}
+                data-project-id={item.id}
+                key={item.id}
+                type="button"
+                onClick={() => openProject(item.id)}
+              >
+                <span className="studioProjectItemTitle">
+                  <i className={`projectStatusDot status-${status}`} />
+                  <strong>{item.title}</strong>
+                </span>
+                <span className="studioProjectItemMeta">
+                  {item.model_name || defaultModel} · {projectStatusLabel(status)}
+                </span>
+                <span className="studioProjectItemProgress"><i style={{ width: `${Math.max(0, Math.min(100, itemJob?.progress ?? 0))}%` }} /></span>
+                <small>
+                  {completed ? `${completed}/${item.target_chapters || "--"} 章` : `${item.target_chapters || "--"} 章目标`}
+                  {words ? ` · ${formatInteger(words)} 字` : ""}
+                </small>
+              </button>
+            );
+          })}
+          {!visibleProjects.length && <span className="studioProjectEmpty">没有匹配的项目</span>}
+        </div>
+      </aside>
       <div className="panel studioCreatePanel">
-        <div className="panelHead">
-          <h2>项目</h2>
-          <span className="muted">{projects.length} 个</span>
-        </div>
-        <div className="list compact projectList">
-          {projects.map((item) => (
-            <button key={item.id} className={selectedProjectId === item.id ? "row active" : "row"} onClick={() => setSelectedProjectId(item.id)}>
-              <strong>{item.title}</strong>
-              <span>{item.genre || "未设题材"} · {item.status}</span>
-            </button>
-          ))}
-          {!projects.length && <Empty text="暂无项目。" />}
-        </div>
-
         <section className="workflowBox">
           <div className="workflowHead">
             <h3>项目创建向导</h3>
@@ -3089,29 +3243,49 @@ function StudioPanel({
         {project ? (
           <>
             <div className="panelHead projectHead">
-              <h2>{project.title}</h2>
+              <div className="projectHeading">
+                <h2>{project.title}</h2>
+                <div className="projectMetaLine">
+                  <span className={`projectStatusBadge status-${marathonJob?.status ?? project.status}`}>
+                    {projectStatusLabel(marathonJob?.status ?? project.status)}
+                  </span>
+                  <span>{project.model_name || defaultModel}</span>
+                  <span>{project.target_chapters || "--"} 章</span>
+                  <span>{formatInteger(project.target_words)} 字目标</span>
+                  {marathonJob?.checkpoint?.completed_chapters != null && (
+                    <span>已写 {Number(marathonJob.checkpoint.completed_chapters)} 章</span>
+                  )}
+                </div>
+              </div>
               <div className="actions">
+                <button className="iconButton" type="button" title="导出项目" onClick={() => onExport(project.id)}>
+                  <Download size={16} />
+                </button>
+                <button
+                  className="iconButton dangerIcon"
+                  type="button"
+                  title="删除项目"
+                  onClick={() => window.confirm(`确认删除项目《${project.title}》及其全部章节和记忆？`) && onDeleteProject(project.id)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            </div>
+            <section className="studioPlanningView">
+            <div className="planningToolbar">
+              <label>
+                <span>趋势依据</span>
                 <select value={trendId ?? ""} onChange={(e) => setTrendId(e.target.value ? Number(e.target.value) : null)}>
                   <option value="">不使用趋势</option>
                   {trends.map((trend) => (
                     <option key={trend.id} value={trend.id}>{trend.source} #{trend.id}</option>
                   ))}
                 </select>
-                <button className="primary" onClick={() => onBible(project.id, trendId, direction, presetId)}>
-                  <Brain size={16} /> 生成圣经
-                </button>
-                <button className="secondary" onClick={() => onExport(project.id)}>
-                  <Download size={16} /> 导出
-                </button>
-                <button
-                  className="danger textDanger"
-                  onClick={() => window.confirm(`确认删除项目《${project.title}》及其全部章节和记忆？`) && onDeleteProject(project.id)}
-                >
-                  <Trash2 size={16} /> 删除项目
-                </button>
-              </div>
+              </label>
+              <button className="primary" type="button" onClick={() => onBible(project.id, trendId, direction, presetId)}>
+                <Brain size={16} /> 重新生成圣经
+              </button>
             </div>
-            <section className="studioPlanningView">
             <MarathonControl
               job={marathonJob}
               board={board}
@@ -3454,6 +3628,8 @@ function StudioPanel({
             )}
             </section>
           </>
+        ) : selectedProjectId ? (
+          <div className="studioProjectLoading"><Loader2 className="spin" size={18} /><span>正在加载项目...</span></div>
         ) : (
           <Empty text="创建或选择写作项目。" />
         )}
@@ -4018,6 +4194,22 @@ function memoryKindLabel(kind: string) {
     character: "人物",
     relation: "关系"
   }[kind] ?? kind;
+}
+
+function projectStatusLabel(value: string) {
+  return ({
+    queued: "排队中",
+    running: "生成中",
+    writing: "写作中",
+    outlined: "已规划",
+    created: "待规划",
+    completed: "已完成",
+    done: "已完成",
+    failed: "失败",
+    cancelled: "已取消",
+    interrupted: "已中断",
+    preview: "预览"
+  } as Record<string, string>)[value] ?? value;
 }
 
 function presetText(preset: NovelPreset) {

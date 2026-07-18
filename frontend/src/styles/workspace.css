@@ -1098,7 +1098,7 @@
 .grid.studio {
   display: grid;
   gap: 12px;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: 248px minmax(0, 1fr);
 }
 
 .studioModeBar {
@@ -1109,6 +1109,7 @@
   display: flex;
   gap: 12px;
   justify-content: space-between;
+  grid-column: 1 / -1;
   min-height: 48px;
   padding: 6px;
 }
@@ -1158,7 +1159,162 @@
   width: 100%;
 }
 
+.studioProjectRail {
+  align-self: start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  max-height: calc(100vh - 96px);
+  min-width: 0;
+  overflow: hidden;
+  position: sticky;
+  top: 82px;
+}
+
+.studioProjectRailHead {
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  min-height: 46px;
+  padding: 7px 9px 7px 12px;
+}
+
+.studioProjectRailHead > div {
+  align-items: baseline;
+  display: flex;
+  gap: 7px;
+}
+
+.studioProjectRailHead strong {
+  font-size: 13px;
+}
+
+.studioProjectRailHead span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.studioProjectSearch {
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  display: grid;
+  gap: 7px;
+  grid-template-columns: 16px minmax(0, 1fr);
+  padding: 8px 10px;
+}
+
+.studioProjectSearch input {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+}
+
+.studioProjectSearch input:focus {
+  box-shadow: none;
+}
+
+.studioProjectList {
+  max-height: calc(100vh - 190px);
+  overflow-y: auto;
+}
+
+.studioProjectItem {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  text-align: left;
+  width: 100%;
+}
+
+.studioProjectItem:hover,
+.studioProjectItem.active {
+  background: var(--surface-2);
+}
+
+.studioProjectItem.active {
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.studioProjectItemTitle {
+  align-items: center;
+  display: grid;
+  gap: 7px;
+  grid-template-columns: 8px minmax(0, 1fr);
+}
+
+.studioProjectItemTitle strong {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.projectStatusDot {
+  background: var(--muted);
+  border-radius: 50%;
+  display: block;
+  height: 7px;
+  width: 7px;
+}
+
+.projectStatusDot.status-running,
+.projectStatusDot.status-writing,
+.projectStatusDot.status-queued {
+  background: var(--success);
+}
+
+.projectStatusDot.status-failed,
+.projectStatusDot.status-interrupted,
+.projectStatusDot.status-cancelled {
+  background: var(--danger);
+}
+
+.projectStatusDot.status-outlined,
+.projectStatusDot.status-created {
+  background: var(--info);
+}
+
+.studioProjectItemMeta,
+.studioProjectItem small {
+  color: var(--muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studioProjectItemProgress {
+  background: var(--surface-3);
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.studioProjectItemProgress i {
+  background: var(--primary);
+  display: block;
+  height: 100%;
+}
+
+.studioProjectEmpty {
+  color: var(--muted);
+  display: block;
+  font-size: 11px;
+  padding: 16px 12px;
+}
+
 .studioCreatePanel {
+  grid-column: 2;
   margin: 0 auto;
   max-width: 900px;
   width: 100%;
@@ -1173,6 +1329,7 @@
   background: transparent;
   border: 0;
   box-shadow: none;
+  grid-column: 2;
   min-height: 0;
   padding: 0;
 }
@@ -1194,15 +1351,109 @@
 }
 
 .studioProjectPanel > .projectHead {
+  align-items: start;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   margin: 0 0 12px;
   padding: 10px 12px;
 }
 
 .studioProjectPanel > .projectHead h2 {
   font-size: 18px;
+}
+
+.projectHeading {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.projectHeading h2 {
+  overflow-wrap: anywhere;
+}
+
+.studioProjectPanel > .projectHead .actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 6px;
+  width: auto;
+}
+
+.studioProjectPanel > .projectHead .actions .iconButton {
+  flex: 0 0 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  width: 36px;
+}
+
+.projectMetaLine {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 10px;
+  gap: 5px 10px;
+}
+
+.projectStatusBadge {
+  background: var(--surface-3);
+  border-radius: 4px;
+  color: var(--muted);
+  padding: 2px 6px;
+}
+
+.projectStatusBadge.status-running,
+.projectStatusBadge.status-writing,
+.projectStatusBadge.status-queued {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.projectStatusBadge.status-failed,
+.projectStatusBadge.status-interrupted,
+.projectStatusBadge.status-cancelled {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.dangerIcon {
+  color: var(--danger);
+}
+
+.planningToolbar {
+  align-items: end;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+}
+
+.planningToolbar label {
+  display: grid;
+  gap: 4px;
+  min-width: 220px;
+}
+
+.planningToolbar label span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.studioProjectLoading {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  min-height: 240px;
 }
 
 .workflowBox {
@@ -1295,7 +1546,7 @@
   align-items: start;
   display: grid;
   gap: 12px;
-  grid-template-columns: 180px minmax(480px, 1fr) 260px;
+  grid-template-columns: 164px minmax(380px, 1fr) 230px;
   min-width: 0;
 }
 
@@ -1388,6 +1639,7 @@
 
 .chapterDesk .manuscript {
   min-height: 560px;
+  min-width: 0;
   resize: vertical;
 }
 
@@ -1635,18 +1887,51 @@
     flex-direction: column;
   }
 
+  .grid.studio {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .grid.studio > .studioModeBar {
     order: -2;
   }
 
   .grid.studio > .studioProjectPanel,
   .grid.studio > .studioCreatePanel {
+    grid-column: 1;
     order: 0;
+  }
+
+  .grid.studio > .studioProjectRail {
+    grid-column: 1;
+    order: -1;
   }
 
   .studioProjectSelect {
     flex-basis: auto;
     min-width: 0;
+  }
+
+  .studioProjectRail {
+    max-height: none;
+    position: static;
+  }
+
+  .studioProjectSearch {
+    display: none;
+  }
+
+  .studioProjectList {
+    display: grid;
+    grid-auto-columns: minmax(210px, 250px);
+    grid-auto-flow: column;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .studioProjectItem {
+    border-bottom: 0;
+    border-right: 1px solid var(--border);
   }
 
   .chapterWorkspace {
