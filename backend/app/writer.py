@@ -366,8 +366,8 @@ async def generate_bible_and_outline(
     extra_requirements: str = "",
     preset_id: str = "",
 ) -> WritingProject:
-    llm = LLMClient()
     project = _get_project(session, project_id)
+    llm = LLMClient(project.model_name)
     style = _style_reference(session, project.style_reference_book_id)
     trend = _trend_reference(session, trend_snapshot_id)
     preset = _preset_reference(preset_id)
@@ -755,8 +755,8 @@ async def generate_chapter_plan(
     chapter_no: int,
     user_direction: str = "",
 ) -> ChapterPlan:
-    llm = LLMClient()
     project = _get_project(session, project_id)
+    llm = LLMClient(project.model_name)
     await ensure_story_window(session, llm, project, chapter_no)
     recent = _recent_context(session, project_id, chapter_no)
     memory = _ledger_context(session, project_id, before_chapter=chapter_no)
@@ -830,9 +830,9 @@ async def generate_draft(
     rewrite: bool = False,
     user_direction: str = "",
 ) -> Draft:
-    llm = LLMClient()
-    memory_index = MemoryIndex(llm)
     project = _get_project(session, project_id)
+    llm = LLMClient(project.model_name)
+    memory_index = MemoryIndex(llm)
     plan = session.exec(
         select(ChapterPlan).where(ChapterPlan.project_id == project_id, ChapterPlan.chapter_no == chapter_no)
     ).first()
@@ -1219,7 +1219,7 @@ async def _extract_draft_memory_data(
     project: WritingProject,
     draft: Draft,
 ) -> Dict[str, Any]:
-    llm = LLMClient()
+    llm = LLMClient(project.model_name)
     prompt = f"""请从用户修订后的章节正文中抽取长篇写作记忆，输出 JSON：
 {{
   "summary": "本章摘要",
@@ -1386,7 +1386,7 @@ async def _quality_check_data(
     project: WritingProject,
     draft: Draft,
 ) -> Dict[str, Any]:
-    llm = LLMClient()
+    llm = LLMClient(project.model_name)
     project_id = int(project.id or 0)
     ledger = _ledger_context(session, project_id, before_chapter=draft.chapter_no + 1)
     originality = await originality_check(session, project, draft)
@@ -1860,8 +1860,8 @@ async def revise_chapter(
 
 
 async def continuity_audit(session: Session, project_id: int) -> Dict[str, Any]:
-    llm = LLMClient()
     project = _get_project(session, project_id)
+    llm = LLMClient(project.model_name)
     drafts = _latest_drafts(session, project_id)
     characters = session.exec(select(Character).where(Character.project_id == project_id)).all()
     all_relations = session.exec(

@@ -7,7 +7,7 @@ from typing import Dict
 from sqlalchemy import Engine, inspect, text
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 _COLUMN_MIGRATIONS: Dict[str, Dict[str, str]] = {
@@ -71,6 +71,7 @@ _COLUMN_MIGRATIONS: Dict[str, Dict[str, str]] = {
     },
     "writingproject": {
         "target_chapters": "INTEGER NOT NULL DEFAULT 0",
+        "model_name": "TEXT NOT NULL DEFAULT ''",
         "planning_json": "TEXT NOT NULL DEFAULT '{}'",
         "plan_version": "INTEGER NOT NULL DEFAULT 0",
     },

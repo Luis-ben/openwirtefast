@@ -1428,6 +1428,7 @@ def to_project_read(project: WritingProject) -> ProjectRead:
         taboo=project.taboo,
         target_words=project.target_words,
         target_chapters=project.target_chapters,
+        model_name=project.model_name,
         style_reference_book_id=project.style_reference_book_id,
         bible=project.bible,
         outline=project.outline,

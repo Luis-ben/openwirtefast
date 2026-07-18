@@ -292,6 +292,7 @@ class WritingProject(SQLModel, table=True):
     taboo: str = ""
     target_words: int = 0
     target_chapters: int = 0
+    model_name: str = ""
     style_reference_book_id: Optional[int] = Field(default=None, index=True)
     bible: str = ""
     outline: str = ""

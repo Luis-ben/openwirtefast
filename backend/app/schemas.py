@@ -179,6 +179,7 @@ class ProjectCreate(BaseModel):
     taboo: str = ""
     target_words: int = 0
     target_chapters: int = Field(default=0, ge=0, le=5000)
+    model_name: str = ""
     style_reference_book_id: Optional[int] = None
 
 

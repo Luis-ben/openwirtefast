@@ -181,8 +181,9 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
 
 
 class LLMClient:
-    def __init__(self) -> None:
+    def __init__(self, model_name: str = "") -> None:
         self.settings = get_settings()
+        self.model_name = model_name.strip() or self.settings.chat_model
         self._bge_model: Any = None
         self._analysis_calls: Dict[str, int] = {
             "api": 0,
@@ -304,7 +305,7 @@ class LLMClient:
                 )
             )
             result = await client.chat.completions.create(
-                model=self.settings.chat_model,
+                model=self.model_name,
                 response_model=schema,
                 temperature=temperature,
                 max_retries=2,
@@ -345,7 +346,7 @@ class LLMClient:
             return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
 
         payload: Dict[str, Any] = {
-            "model": self.settings.chat_model,
+            "model": self.model_name,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -382,7 +383,7 @@ class LLMClient:
             "wire_api": self.wire_api,
             "json_mode": self.json_mode,
             "auth_mode": self.settings.auth_mode,
-            "chat_model": self.settings.chat_model,
+            "chat_model": self.model_name,
             "llm_request_timeout_seconds": self.settings.llm_request_timeout_seconds,
             "llm_max_output_tokens": self.settings.llm_max_output_tokens,
             "llm_max_concurrency": self.settings.llm_max_concurrency,
@@ -487,7 +488,7 @@ class LLMClient:
     ) -> str:
         headers = self._auth_headers()
         payload: Dict[str, Any] = {
-            "model": self.settings.chat_model,
+            "model": self.model_name,
             "instructions": system,
             "input": user,
             "temperature": temperature,

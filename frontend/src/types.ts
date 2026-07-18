@@ -323,6 +323,7 @@ export type Project = {
   taboo: string;
   target_words: number;
   target_chapters: number;
+  model_name?: string;
   style_reference_book_id?: number | null;
   bible: string;
   outline: string;

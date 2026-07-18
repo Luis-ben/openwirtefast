@@ -22,6 +22,13 @@ def test_llm_status_demo_mode():
     assert "chat_model" in status
 
 
+def test_llm_project_model_override_is_reported():
+    client = LLMClient("gpt-5.6")
+
+    assert client.model_name == "gpt-5.6"
+    assert client.status()["chat_model"] == "gpt-5.6"
+
+
 @pytest.mark.asyncio
 async def test_llm_smoke_test_demo_mode():
     client = LLMClient()
