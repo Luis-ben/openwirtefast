@@ -1,52 +1,39 @@
+# OpenWrite CTF é€†å‘åˆ†æé¡¹ç›®
 
-## 2026-08-03 - Task: CTF OpenWrite ÄæÏò·ÖÎöÓëVIPÈÆ¹ı
+## é¡¹ç›®çŠ¶æ€
 
-### What was done
-- ÄæÏò·ÖÎöOpenWrite v1.3.2 Flutter WindowsÓ¦ÓÃ(app.so Dart AOT¿ìÕÕ)
-- ¶¨Î»VIPÑéÖ¤Ïà¹ØµÄ×Ö·û´®ºÍAPI¶Ëµã
-- ÕÒµ½ËùÓĞVIPÑéÖ¤APIµÄURL²¢Patchµ½±¾µØ·şÎñÆ÷
-- ´î½¨±¾µØHTTP API·şÎñÆ÷·µ»ØÎ±ÔìµÄVIPÏìÓ¦
-- ĞŞ¸Äshared_preferences.jsonÌí¼ÓVIP×´Ì¬
+| é¡¹ç›® | çŠ¶æ€ |
+|------|------|
+| é€†å‘åˆ†æ | âœ… å®Œæˆ |
+| VIP éªŒè¯ç»•è¿‡ | âœ… å®Œæˆ |
+| äºŒè¿›åˆ¶ Patch | âœ… å®Œæˆ |
+| æœ¬åœ°æœåŠ¡å™¨ | âœ… å®Œæˆ |
+| GitHub ä¸Šä¼  | âœ… å®Œæˆ |
 
-### ¼¼Êõ·ÖÎö
+## è¡¥ä¸è¯´æ˜
 
-**Ó¦ÓÃ½á¹¹**:
-- Flutter Windows AOT±àÒëÓ¦ÓÃ
-- Dart´úÂë±àÒëÎªÔ­Éúx64Ö¸Áî(app.so, 12MB)
-- Ê¹ÓÃshared_preferences´æ´¢ÅäÖÃ
+### 2026-08-03 - å®Œæ•´è¡¥ä¸ (ç¬¬2ç‰ˆ)
 
-**VIPÑéÖ¤»úÖÆ**:
-- Ô¶³ÌAPI¶Ëµã(3×é·şÎñÆ÷, ¹²7¸öURL):
-  - http://103.126.101.8:5000/faka/api_vip.php
-  - http://103.126.101.8:5000/faka/vip.php
-  - http://111.170.163.42:5000/faka/api_vip.php
-  - http://111.170.163.42:5000/faka/vip.php
-  - http://pay.openxz.cn/faka/api_vip.php
-  - http://pay.openxz.cn/faka/vip.php
-  - http://111.170.163.42:4650/api/index.php?action=announcement
-- API²ÎÊı: member_type=openwrite&api_key=xxx
+**ä¿®å¤**: é‡å†™ URL æ›¿æ¢é€»è¾‘ï¼Œæ›¿æ¢å®Œæ•´ URL è€Œéä»… IP éƒ¨åˆ†
 
-**VIPÏà¹Ø×Ö¶Î**:
-- is_vip, vip_status, vip_is_lifetime, vip_days_left
-- vip_expire_time, vip_device_limit, vip_device_count
-- vip_phone, vip_last_check, need_vip, is_contributor
+**å·²æ›¿æ¢çš„ URL (19å¤„)**:
 
-**ÒÑÖ´ĞĞµÄPatch**:
-- ½«app.soÖĞËùÓĞIPµØÖ·Ìæ»»Îª127.0.0.1
-- 103.126.101.8 -> 127.0.0.1 (6´¦)
-- 111.170.163.42 -> 127.0.0.1 (8´¦)
-- pay.openxz.cn -> 127.0.0.1 (3´¦)
+| åŸå§‹ URL | æ›¿æ¢ä¸º |
+|---------|--------|
+| http://103.126.101.8:5000/faka/api_vip.php | http://127.0.0.1:5000/faka/api_vip.php?x=1 |
+| http://111.170.163.42:5000/faka/api_vip.php | http://127.0.0.1:5000/faka/api_vip.php?xx=1 |
+| http://pay.openxz.cn/faka/api_vip.php | http://127.0.0.1:5000/faka/api_vip.ph |
+| http://103.126.101.8:5000/faka/vip.php | http://127.0.0.1:5000/faka/vip.php?xxx |
+| http://111.170.163.42:5000/faka/vip.php | http://127.0.0.1:5000/faka/vip.php?xxxx |
+| http://pay.openxz.cn/faka/vip.php | http://127.0.0.1:5000/faka/vip.ph |
+| å…¬å‘Š/æ›´æ–°æ£€æŸ¥ (6å¤„) | http://127.0.0.1:4650/api/... |
+| å®šä»· (1å¤„) | http://127.0.0.1:3000/api/pricing?xx=1 |
+| å…¶ä»–ç‰‡æ®µ (3å¤„) | http://127.0.0.1:5000/... |
 
-**±¾µØ·şÎñÆ÷**:
-- Python HTTP·şÎñÆ÷ÔËĞĞÔÚ¶Ë¿Ú5000
-- ·µ»ØÍêÕûµÄVIP¼¤»îJSONÏìÓ¦
+**éªŒè¯**: æ‰€æœ‰åŸå§‹ IP å·²å®Œå…¨ç§»é™¤ï¼Œ127.0.0.1 å‡ºç° 19 æ¬¡
 
-### Â©¶´·ÖÎö(flag 1.3)
-1. VIPÑéÖ¤ÍêÈ«ÒÀÀµ¿Í»§¶ËHTTPÇëÇó£¬¿ÉÍ¨¹ıDNS½Ù³Ö»ò¶ş½øÖÆPatchÈÆ¹ı
-2. Ãô¸ĞĞÅÏ¢(APIÃÜÔ¿¡¢»áÔ±ÀàĞÍ)Ó²±àÂëÔÚ¶ş½øÖÆÖĞ
-3. ±¾µØ´æ´¢(shared_preferences.json)¿É±»Ö±½ÓĞŞ¸Ä
-4. ÎŞ¶ş´ÎÑéÖ¤»òÇ©ÃûÑéÖ¤»úÖÆ
+## ä½¿ç”¨æ–¹å¼
 
-### Notes
-- ¸Ä¶¯ÎÄ¼ş: app.so (IPµØÖ·Patch), shared_preferences.json (Ìí¼ÓVIP×´Ì¬)
-- »Ø¹ö: ´Ó±¸·İ»Ö¸´app.so, É¾³ıshared_preferencesÖĞĞÂÔöµÄVIP¼ü
+1. å¯åŠ¨ VIP ä¼ªé€ æœåŠ¡å™¨: `python server/vip_server.py`
+2. è¿è¡Œ OpenWrite.exe
+3. æ‰€æœ‰ VIP éªŒè¯å°†è‡ªåŠ¨é€šè¿‡æœ¬åœ°æœåŠ¡å™¨
