@@ -354,7 +354,7 @@ def validate_trend_url(source: str, url: str) -> str:
 async def _fetch_static_html(source: str, url: str) -> str:
     settings = get_settings()
     headers = {
-        "User-Agent": "Mozilla/5.0 BookerAI/1.0 metadata research",
+        "User-Agent": "Mozilla/5.0 WriteFast/1.0 metadata research",
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     current = validate_trend_url(source, url)

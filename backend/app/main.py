@@ -135,7 +135,7 @@ async def lifespan(app: FastAPI):
         await stop_job_workers()
 
 
-app = FastAPI(title="Booker AI Novel Studio", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="WriteFast AI Novel Studio", version="0.1.0", lifespan=lifespan)
 app.middleware("http")(request_metrics_middleware)
 
 app.add_middleware(

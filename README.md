@@ -1,4 +1,24 @@
-# Booker AI
+# WriteFast
+
+WriteFast is a local-first AI workspace for Chinese long-form fiction. It supports book analysis, story planning, structured memory, chapter drafting, revision workflows, and OpenAI-compatible model providers.
+
+This branch is an independent implementation built from the project in this repository. It does not contain OpenWrite source code, binaries, visual assets, account systems, license logic, or bypass tooling, and is not affiliated with OpenWrite.
+
+## Release Quick Start
+
+```powershell
+Copy-Item .env.example .env
+.\scripts\install.ps1
+.\scripts\dev.ps1
+```
+
+- Web app: `http://127.0.0.1:5174`
+- API docs: `http://127.0.0.1:8010/docs`
+- Container deployment: `docker compose up --build`, then open `http://127.0.0.1:8080`
+
+See `CLEAN_ROOM_NOTICE.md`, `CONTRIBUTING.md`, and `SECURITY.md` before publishing or extending the project.
+
+## Existing Technical Notes
 
 面向中文长篇小说的拆书、趋势研究与连续创作工作台。
 
@@ -21,7 +41,7 @@
 
 ## 模型与中转兼容
 
-Booker 可连接 OpenAI 官方接口、OpenAI 兼容中转、Azure 风格网关以及本地兼容服务。设置页支持：
+WriteFast 可连接 OpenAI 官方接口、OpenAI 兼容中转、Azure 风格网关以及本地兼容服务。设置页支持：
 
 - `WIRE_API=auto|responses|chat_completions`：自动探测或固定 Responses / Chat Completions 协议。
 - Base URL 可填写服务根地址、`/v1` 地址或完整的标准端点；系统会尝试根路径与 `/v1` 路径。

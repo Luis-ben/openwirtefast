@@ -49,7 +49,7 @@ def create_database_backup(
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         label = re.sub(r"[^0-9A-Za-z_-]+", "-", reason).strip("-")[:32] or "backup"
-        target = backup_dir / f"booker-{stamp}-{label}.sqlite3"
+        target = backup_dir / f"writefast-{stamp}-{label}.sqlite3"
         source_connection = sqlite3.connect(str(source), timeout=60)
         destination_connection = sqlite3.connect(str(target), timeout=60)
         try:
@@ -80,17 +80,17 @@ def list_database_backups(limit: int = 30) -> List[Dict[str, Any]]:
     backup_dir = get_settings().data_dir.resolve() / "backups"
     if not backup_dir.exists():
         return []
-    paths = sorted(backup_dir.glob("booker-*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
+    paths = sorted(backup_dir.glob("writefast-*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
     return [_backup_payload(path, created=False, reason="", message="") for path in paths[: max(1, limit)]]
 
 
 def _latest_backup(backup_dir: Path) -> Optional[Path]:
-    paths = list(backup_dir.glob("booker-*.sqlite3"))
+    paths = list(backup_dir.glob("writefast-*.sqlite3"))
     return max(paths, key=lambda path: path.stat().st_mtime) if paths else None
 
 
 def _prune_backups(backup_dir: Path, retention: int) -> None:
-    paths = sorted(backup_dir.glob("booker-*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
+    paths = sorted(backup_dir.glob("writefast-*.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
     for path in paths[retention:]:
         path.unlink(missing_ok=True)
 

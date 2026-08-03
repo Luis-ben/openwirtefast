@@ -12,7 +12,7 @@ $script = @'
 import sqlite3
 from pathlib import Path
 
-db = Path("data/booker.sqlite3")
+db = Path("data/writefast.sqlite3")
 tables = [
     "qualityreport",
     "draft",
@@ -59,7 +59,7 @@ for folder in ["data/chroma", "data/drafts", "data/exports", "data/trends"]:
             except PermissionError:
                 print(f"Skipped locked file: {child}")
 
-print("Booker data reset complete.")
+print("WriteFast data reset complete.")
 '@
 
 $script | & ".\.venv\Scripts\python.exe" -

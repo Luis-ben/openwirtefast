@@ -24,9 +24,9 @@ class Settings(BaseSettings):
     book_analysis_max_attempts: int = 10000
     embedding_backend: str = "auto"
     embedding_model_path: str = "BAAI/bge-m3"
-    trend_dynamic_enabled: bool = True
+    trend_dynamic_enabled: bool = False
     trend_request_timeout_seconds: int = 30
-    trend_archive_raw: bool = True
+    trend_archive_raw: bool = False
     trend_poll_interval_minutes: int = 360
     trend_poll_sources: str = "qidian_newsign,qidian_yuepiao,fanqie,zongheng,jinjiang,qimao"
     trend_freshness_minutes: int = 300
@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     llm_reasoning_effort: str = ""
     llm_json_mode: str = "auto"
     data_dir: Path = Path("./data")
-    database_url: str = "sqlite:///./data/booker.sqlite3"
+    database_url: str = "sqlite:///./data/writefast.sqlite3"
     allow_fake_llm: bool = True
     max_upload_mb: int = 50
     qidian_newsign_url: str = "https://www.qidian.com/rank/newsign/"

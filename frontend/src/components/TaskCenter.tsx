@@ -26,7 +26,7 @@ export function TaskCenter({
   analyses: AnalysisTask[];
   metrics?: SystemMetrics | null;
 }) {
-  const [expanded, setExpanded] = useState(() => window.localStorage.getItem("booker:task-center") === "open");
+  const [expanded, setExpanded] = useState(() => window.localStorage.getItem("writefast:task-center") === "open");
   const visibleJobs = useMemo(() => {
     const seen = new Set<string>();
     return jobs.filter(({ job }) => {
@@ -42,7 +42,7 @@ export function TaskCenter({
   const lead = visibleJobs.find(({ job }) => !terminalStates.has(job.status));
 
   useEffect(() => {
-    window.localStorage.setItem("booker:task-center", expanded ? "open" : "closed");
+    window.localStorage.setItem("writefast:task-center", expanded ? "open" : "closed");
   }, [expanded]);
 
   return (

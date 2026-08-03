@@ -59,7 +59,7 @@ const writingWorkflowRefs = [
   { name: "NovelClaw", point: "动态记忆优先，适合长篇协作生成和章节连续性控制。" },
   { name: "Novellis", point: "知识图谱、系列圣经、时间线和世界构建，适合大设定项目。" },
   { name: "InkMind", point: "章节生成、改写和评估闭环，适合写作后质检迭代。" },
-  { name: "Booker方案", point: "多轮处理 + 记忆账本 + 可选文风 RAG，不把超长文本塞进单次模型。" }
+  { name: "WriteFast 方案", point: "多轮处理 + 记忆账本 + 可选文风 RAG，不把超长文本塞进单次模型。" }
 ];
 
 function initialTheme(): VisualTheme {
@@ -955,7 +955,7 @@ function HomePanel({
     <section className="homeGrid">
       <div className="commandDeck">
         <div className="deckCopy">
-          <span className="eyebrow">Xizebooker / AI Novel Command Center</span>
+          <span className="eyebrow">WriteFast / AI Novel Command Center</span>
           <h2>从拆书、趋势到连续写作，一屏掌控长篇小说生产线。</h2>
           <p>
             把授权文本拆成文风样本和剧情记忆，把榜单信号变成创作策略，再用章节规划、上下文包和 AI 质检稳住长篇连载。
@@ -4279,7 +4279,7 @@ function Empty({ text }: { text: string }) {
 
 function tabTitle(tab: Tab) {
   return {
-    home: "Xizebooker",
+    home: "WriteFast",
     books: "拆书库",
     trends: "趋势雷达",
     "trends-overview": "总数据",

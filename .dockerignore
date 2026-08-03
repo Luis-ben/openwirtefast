@@ -1,0 +1,13 @@
+.env
+.git
+.venv
+.pytest_cache
+.pytest-runtime
+node_modules
+frontend/node_modules
+frontend/dist
+data
+output
+*.log
+__pycache__
+*.pyc

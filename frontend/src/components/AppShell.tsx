@@ -78,7 +78,7 @@ export function AppShell({
           <div className="brand">
             <Bot size={20} />
             <div>
-              <strong>Booker</strong>
+              <strong>WriteFast</strong>
               <span>长篇小说生产控制台</span>
             </div>
           </div>

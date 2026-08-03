@@ -7,6 +7,7 @@ __pycache__/
 .pytest_cache/
 .pytest-runtime/
 .pytest-tmp/
+.run-data/
 *.pyc
 *.log
 *.sqlite3-shm
@@ -16,6 +17,13 @@ pt_root.txt
 backend/pt_out.txt
 node_modules/
 dist/
+data/*
+!data/uploads/
+!data/chroma/
+!data/drafts/
+!data/trends/
+!data/exports/
+!data/backups/
 data/uploads/*
 data/chroma/*
 data/drafts/*

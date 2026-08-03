@@ -29,4 +29,4 @@ if (-not $pythonCreated) {
 }
 
 Set-Location ".\frontend"
-npm install
+npm ci

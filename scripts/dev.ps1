@@ -24,5 +24,5 @@ Start-Process powershell -WindowStyle Hidden -ArgumentList @(
   "cd '$root\frontend'; npm run dev"
 )
 
-Write-Host "Booker backend: http://127.0.0.1:8010/docs"
-Write-Host "Booker frontend: http://127.0.0.1:5174"
+Write-Host "WriteFast backend: http://127.0.0.1:8010/docs"
+Write-Host "WriteFast frontend: http://127.0.0.1:5174"
