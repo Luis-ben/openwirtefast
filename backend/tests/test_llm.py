@@ -105,6 +105,39 @@ def test_compatible_endpoint_candidates_cover_root_and_v1():
     assert client._endpoint_candidates("responses") == ["https://relay.example/v1/responses"]
 
 
+def test_anthropic_endpoint_candidates_cover_root_and_v1(monkeypatch):
+    client = LLMClient()
+    monkeypatch.setattr(client.settings, "openai_base_url", "https://relay.example")
+    assert client._anthropic_endpoint_candidates() == [
+        "https://relay.example/anthropic/messages",
+        "https://relay.example/messages",
+        "https://relay.example/v1/messages",
+    ]
+    monkeypatch.setattr(client.settings, "openai_base_url", "https://relay.example/v1/messages")
+    assert client._anthropic_endpoint_candidates() == ["https://relay.example/v1/messages"]
+    monkeypatch.setattr(client.settings, "openai_base_url", "https://relay.example/anthropic/messages")
+    assert client._anthropic_endpoint_candidates() == ["https://relay.example/anthropic/messages"]
+
+
+def test_anthropic_text_parser_accepts_message_blocks():
+    assert LLMClient._anthropic_text(
+        {"content": [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]}
+    ) == "first\nsecond"
+
+
+def test_anthropic_stream_parser_joins_text_deltas():
+    body = "\n".join(
+        [
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":12}}}',
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"first"}}',
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":" second"}}',
+            'data: {"type":"message_delta","usage":{"output_tokens":4}}',
+        ]
+    )
+
+    assert LLMClient._anthropic_stream_text(body) == "first second"
+
+
 def test_response_parsers_accept_both_openai_wire_shapes():
     response_text = LLMClient._responses_text(
         {"output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}
@@ -166,6 +199,31 @@ def test_auth_headers_cover_common_relay_modes():
     assert {"Authorization", "api-key", "x-api-key"} <= headers.keys()
 
 
+def test_anthropic_headers_follow_the_configured_auth_mode():
+    client = LLMClient()
+    client.settings.openai_api_key = "test-secret"
+
+    client.settings.auth_mode = "bearer"
+    bearer_headers = client._anthropic_headers()
+    assert bearer_headers["Authorization"] == "Bearer test-secret"
+    assert bearer_headers["x-api-key"] == "test-secret"
+    assert bearer_headers["anthropic-version"] == "2023-06-01"
+
+    client.settings.auth_mode = "x_api_key"
+    x_api_key_headers = client._anthropic_headers()
+    assert x_api_key_headers["x-api-key"] == "test-secret"
+
+    client.settings.auth_mode = "none"
+    assert "x-api-key" not in client._anthropic_headers()
+
+
+def test_effective_temperature_rejects_non_finite_runtime_values(monkeypatch):
+    client = LLMClient()
+    monkeypatch.setattr(client.settings, "llm_temperature", float("nan"))
+
+    assert client._effective_temperature(None) == 0.7
+
+
 def test_endpoint_fallback_statuses_include_transient_gateway_errors():
     assert {408, 424, 429, 500, 502, 503, 504, 520, 524, 527} <= ENDPOINT_FALLBACK_STATUSES
 
@@ -173,6 +231,15 @@ def test_endpoint_fallback_statuses_include_transient_gateway_errors():
 def test_read_timeout_is_not_retried_to_avoid_duplicate_generation():
     request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
     assert not is_retryable_llm_error(httpx.ReadTimeout("slow", request=request))
+
+
+def test_output_limit_respects_reserved_output_tokens(monkeypatch):
+    client = LLMClient()
+    monkeypatch.setattr(client.settings, "llm_max_output_tokens", 4096)
+    monkeypatch.setattr(client.settings, "reserved_output_tokens", 1600)
+
+    assert client._output_limit(None) == 1600
+    assert client._output_limit(2600) == 1600
 
 
 def test_remote_protocol_error_is_retryable_for_unstable_relays():
@@ -186,6 +253,8 @@ async def test_chat_applies_configured_and_task_output_limits(monkeypatch):
     client.settings.openai_api_key = "test-secret"
     client.settings.wire_api = "chat_completions"
     client.settings.llm_max_output_tokens = 3200
+    client.settings.llm_temperature = 0.31
+    monkeypatch.setattr(client.settings, "reserved_output_tokens", 3200)
     captured = {}
 
     async def fake_post(payload):
@@ -196,7 +265,41 @@ async def test_chat_applies_configured_and_task_output_limits(monkeypatch):
     result = await client.chat("system", "user", max_output_tokens=1800)
 
     assert result == "OK"
+    assert captured["temperature"] == 0.31
     assert captured["max_completion_tokens"] == 1800
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_anthropic_format_and_global_system_prompt(monkeypatch):
+    monkeypatch.setattr(LLMClient, "available", property(lambda _self: True))
+    client = LLMClient()
+    monkeypatch.setattr(client.settings, "openai_api_key", "test-secret")
+    monkeypatch.setattr(client.settings, "use_anthropic_format", True)
+    monkeypatch.setattr(client.settings, "system_prompt", "Project guardrails")
+    monkeypatch.setattr(client.settings, "llm_temperature", 0.42)
+    captured = {}
+
+    async def fake_post(system, user, temperature, max_output_tokens, stream=False):
+        captured.update(
+            {
+                "system": system,
+                "user": user,
+                "temperature": temperature,
+                "max_output_tokens": max_output_tokens,
+                "stream": stream,
+            }
+        )
+        return "OK"
+
+    monkeypatch.setattr(client, "_post_anthropic", fake_post)
+    assert await client.chat("Task system", "Request", max_output_tokens=900, stream=True) == "OK"
+    assert captured == {
+        "system": "Project guardrails\n\nTask system",
+        "user": "Request",
+        "temperature": 0.42,
+        "max_output_tokens": 900,
+        "stream": True,
+    }
 
 
 @pytest.mark.asyncio

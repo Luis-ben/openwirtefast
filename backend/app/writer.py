@@ -7,7 +7,7 @@ from sqlmodel import Session, select
 
 from .analyzer import clear_project_chapter_extractions, persist_extractions
 from .character_tasks import character_task_board
-from .config import get_settings
+from .config import get_settings, writer_context_token_budget
 from .context_compiler import ContextSection, compile_context, format_evidence_hits
 from .llm import LLMClient, is_retryable_llm_error
 from .market import project_market_reference
@@ -119,7 +119,6 @@ async def plan_project_from_material(
             "facts": [],
             "clues": [],
         },
-        temperature=0.45,
         max_output_tokens=1400,
     )
     protagonist = _project_protagonist(data, material)
@@ -247,7 +246,6 @@ async def polish_project_material(
         SYSTEM_WRITER,
         prompt,
         fallback=fallback,
-        temperature=0.45,
         max_output_tokens=800,
     )
     if not data.get("expanded_material"):
@@ -424,7 +422,6 @@ async def generate_bible_and_outline(
             "facts": [],
             "clues": [],
         },
-        temperature=0.5,
         max_output_tokens=1600,
     )
     target_chapters = project.target_chapters or max(20, round((project.target_words or 300000) / 2500))
@@ -538,7 +535,6 @@ async def generate_story_architecture(
                     SYSTEM_WRITER,
                     prompt,
                     fallback=fallback,
-                    temperature=0.35,
                     max_output_tokens=1800,
                 )
             except Exception:
@@ -712,7 +708,6 @@ async def ensure_story_window(
         SYSTEM_WRITER,
         prompt,
         fallback=fallback,
-        temperature=0.35,
         max_output_tokens=1100,
     )
     raw_items = data.get("small_stories", []) if isinstance(data, dict) else []
@@ -778,7 +773,8 @@ async def generate_chapter_plan(
             ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=86, max_chars=4800),
             ContextSection("用户本章方向", user_direction, priority=100, max_chars=1600, required=bool(user_direction)),
         ],
-        token_budget=max(6000, int(get_settings().writer_context_token_budget * 0.75)),
+        token_budget=writer_context_token_budget(scale=0.75),
+        auto_compress=get_settings().auto_clear_context,
     )
     prompt = f"""请生成第 {chapter_no} 章章纲，输出 JSON：
 {{
@@ -799,7 +795,6 @@ async def generate_chapter_plan(
         SYSTEM_WRITER,
         prompt,
         fallback=_demo_chapter_plan_fallback(project, chapter_no, user_direction),
-        temperature=0.45,
         max_output_tokens=900,
     )
     plan = session.exec(
@@ -923,7 +918,8 @@ async def generate_draft(
             ),
             ContextSection("用户补充", user_direction, priority=100, max_chars=1600, required=bool(user_direction)),
         ],
-        token_budget=get_settings().writer_context_token_budget,
+        token_budget=writer_context_token_budget(),
+        auto_compress=get_settings().auto_clear_context,
     )
     rewrite_instruction = ""
     if rewrite and last:
@@ -976,7 +972,6 @@ async def generate_draft(
             SYSTEM_WRITER,
             prompt,
             fallback=fallback,
-            temperature=0.7,
             max_output_tokens=2600,
         )
     version = (last.version + 1) if last else 1
@@ -1175,7 +1170,6 @@ async def _write_draft_segment(
                 await llm.chat(
                     SYSTEM_WRITER,
                     retry_prompt,
-                    temperature=0.7,
                     max_output_tokens=max_output_tokens,
                     stream=True,
                 )
@@ -2321,7 +2315,8 @@ async def chapter_context_package(
             ContextSection("项目检索证据", format_evidence_hits(project_hits, "P"), priority=84, max_chars=5000),
             ContextSection("参考书检索证据", format_evidence_hits(reference_hits, "B"), priority=30, max_chars=3600),
         ],
-        token_budget=get_settings().writer_context_token_budget,
+        token_budget=writer_context_token_budget(),
+        auto_compress=get_settings().auto_clear_context,
     )
     return {
         "project": {

@@ -1,4 +1,12 @@
-from backend.app.context_compiler import ContextSection, compile_context, format_evidence_hits
+import pytest
+
+from backend.app.config import (
+    MIN_WRITER_CONTEXT_TOKENS,
+    Settings,
+    WriterContextConfigError,
+    writer_context_token_budget,
+)
+from backend.app.context_compiler import ContextBudgetExceeded, ContextSection, compile_context, format_evidence_hits
 
 
 def test_context_compiler_keeps_required_sections_and_reports_truncation():
@@ -22,3 +30,65 @@ def test_format_evidence_hits_includes_stable_citation():
         "B",
     )
     assert "[B1 ch=7 chunk=19]" in value
+
+
+def test_context_compiler_can_preserve_all_sections_when_auto_compression_is_disabled():
+    result = compile_context(
+        [
+            ContextSection("core", "complete source", priority=100, max_chars=2),
+            ContextSection("reference", "all supporting evidence", priority=10, max_chars=2),
+        ],
+        token_budget=1200,
+        auto_compress=False,
+    )
+
+    assert "complete source" in result["text"]
+    assert "all supporting evidence" in result["text"]
+    assert result["truncated"] is False
+
+
+def test_context_compiler_reports_overflow_when_auto_compression_is_disabled():
+    with pytest.raises(ContextBudgetExceeded, match="configured budget"):
+        compile_context(
+            [ContextSection("reference", "x" * 4000, priority=100)],
+            token_budget=1200,
+            auto_compress=False,
+        )
+
+
+def test_writer_context_budget_reserves_model_output_and_prompt_overhead():
+    settings = Settings(
+        model_context_limit=4096,
+        reserved_output_tokens=1872,
+        writer_context_token_budget=18000,
+    )
+
+    assert writer_context_token_budget(settings=settings) == MIN_WRITER_CONTEXT_TOKENS
+
+
+def test_writer_context_budget_accounts_for_global_system_prompt():
+    without_prompt = Settings(
+        model_context_limit=8192,
+        reserved_output_tokens=256,
+        writer_context_token_budget=18000,
+    )
+    with_prompt = Settings(
+        model_context_limit=8192,
+        reserved_output_tokens=256,
+        writer_context_token_budget=18000,
+        system_prompt="rule " * 1000,
+    )
+
+    assert writer_context_token_budget(settings=without_prompt) == 6736
+    assert writer_context_token_budget(settings=with_prompt) == 5069
+
+
+def test_writer_context_budget_flags_incompatible_persisted_settings():
+    incompatible = Settings(
+        model_context_limit=4096,
+        reserved_output_tokens=256,
+        system_prompt="rule " * 1300,
+    )
+
+    with pytest.raises(WriterContextConfigError, match="too little room"):
+        writer_context_token_budget(settings=incompatible)

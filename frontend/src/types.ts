@@ -525,6 +525,12 @@ export type LlmStatus = {
   llm_max_output_tokens?: number;
   llm_max_concurrency?: number;
   llm_reasoning_effort?: string;
+  llm_temperature?: number;
+  model_context_limit?: number;
+  reserved_output_tokens?: number;
+  auto_clear_context?: boolean;
+  use_anthropic_format?: boolean;
+  system_prompt?: string;
   ok?: boolean;
   message?: string;
   provider_metrics?: ProviderMetrics;
@@ -589,6 +595,12 @@ export type LlmSettings = {
   llm_max_concurrency: number;
   llm_reasoning_effort: string;
   llm_json_mode: string;
+  llm_temperature: number;
+  model_context_limit: number;
+  reserved_output_tokens: number;
+  auto_clear_context: boolean;
+  use_anthropic_format: boolean;
+  system_prompt: string;
   embedding_model: string;
   embedding_backend: string;
   embedding_model_path: string;
@@ -610,6 +622,12 @@ export type LlmSettingsUpdate = {
   llm_max_concurrency: number;
   llm_reasoning_effort: string;
   llm_json_mode: string;
+  llm_temperature: number;
+  model_context_limit: number;
+  reserved_output_tokens: number;
+  auto_clear_context: boolean;
+  use_anthropic_format: boolean;
+  system_prompt: string;
   embedding_model: string;
   embedding_backend: string;
   embedding_model_path: string;
@@ -617,4 +635,15 @@ export type LlmSettingsUpdate = {
   book_analysis_ai_final_report: boolean;
   writer_ai_quality_check: boolean;
   clear_api_key?: boolean;
+};
+
+export type OpenWriteSettingsImportResult = {
+  saved: boolean;
+  settings: LlmSettings;
+  status: LlmStatus;
+  imported_keys: string[];
+  ignored_keys: string[];
+  deferred_keys: string[];
+  sensitive_skipped: string[];
+  invalid_keys: string[];
 };

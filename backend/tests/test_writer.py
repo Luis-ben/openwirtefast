@@ -346,6 +346,7 @@ async def test_draft_segment_continues_useful_partial_output():
 
         async def chat(self, _system, prompt, **kwargs):
             self.calls += 1
+            assert "temperature" not in kwargs
             if self.calls == 1:
                 return first
             assert first in prompt

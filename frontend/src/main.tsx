@@ -1140,6 +1140,15 @@ function ApiSettingsPanel({
   const [authMode, setAuthMode] = useState("bearer");
   const [jsonMode, setJsonMode] = useState("auto");
   const [reasoningEffort, setReasoningEffort] = useState("");
+  const [temperature, setTemperature] = useState("0.7");
+  const [contextLimit, setContextLimit] = useState("200000");
+  const [reservedOutputTokens, setReservedOutputTokens] = useState("16000");
+  const [autoClearContext, setAutoClearContext] = useState(true);
+  const [useAnthropicFormat, setUseAnthropicFormat] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [openWritePreferences, setOpenWritePreferences] = useState("");
+  const [importApiKey, setImportApiKey] = useState(false);
+  const [importingPreferences, setImportingPreferences] = useState(false);
   const [requestTimeout, setRequestTimeout] = useState("240");
   const [maxOutputTokens, setMaxOutputTokens] = useState("4096");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
@@ -1158,14 +1167,19 @@ function ApiSettingsPanel({
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const [backups, setBackups] = useState<DatabaseBackup[]>([]);
 
-  const loadSettings = async () => {
-    const next = await api.llmSettings();
+  const applySettings = (next: LlmSettings) => {
     setSettings(next);
     setBaseUrl(next.openai_base_url);
     setWireApi(next.wire_api || "auto");
     setAuthMode(next.auth_mode || "bearer");
     setJsonMode(next.llm_json_mode || "auto");
     setReasoningEffort(next.llm_reasoning_effort || "");
+    setTemperature(String(next.llm_temperature ?? 0.7));
+    setContextLimit(String(next.model_context_limit ?? 200000));
+    setReservedOutputTokens(String(next.reserved_output_tokens ?? 16000));
+    setAutoClearContext(next.auto_clear_context !== false);
+    setUseAnthropicFormat(next.use_anthropic_format === true);
+    setSystemPrompt(next.system_prompt || "");
     setRequestTimeout(String(next.llm_request_timeout_seconds || 240));
     setMaxOutputTokens(String(next.llm_max_output_tokens || 4096));
     setMaxConcurrency(String(next.llm_max_concurrency || 1));
@@ -1178,6 +1192,11 @@ function ApiSettingsPanel({
     setAiQualityCheck(next.writer_ai_quality_check !== false);
     setApiKey("");
     setClearKey(false);
+  };
+
+  const loadSettings = async () => {
+    const next = await api.llmSettings();
+    applySettings(next);
   };
 
   useEffect(() => {
@@ -1216,6 +1235,15 @@ function ApiSettingsPanel({
     setSaving(true);
     setMessage("");
     try {
+      const normalizedContextLimit = Math.max(4096, Math.min(2_000_000, Number(contextLimit) || 200000));
+      const normalizedReservedOutputTokens = Math.max(
+        256,
+        Math.min(Math.max(256, normalizedContextLimit - 2224), Number(reservedOutputTokens) || 16000)
+      );
+      const parsedTemperature = Number(temperature);
+      const normalizedTemperature = Number.isFinite(parsedTemperature)
+        ? Math.max(0, Math.min(2, parsedTemperature))
+        : 0.7;
       const result = await api.saveLlmSettings({
         openai_base_url: baseUrl.trim(),
         wire_api: wireApi,
@@ -1225,6 +1253,12 @@ function ApiSettingsPanel({
         llm_request_timeout_seconds: Math.max(30, Number(requestTimeout) || 240),
         llm_max_output_tokens: Math.max(256, Number(maxOutputTokens) || 4096),
         llm_max_concurrency: Math.max(1, Math.min(16, Number(maxConcurrency) || 1)),
+        llm_temperature: normalizedTemperature,
+        model_context_limit: normalizedContextLimit,
+        reserved_output_tokens: normalizedReservedOutputTokens,
+        auto_clear_context: autoClearContext,
+        use_anthropic_format: useAnthropicFormat,
+        system_prompt: systemPrompt,
         openai_api_key: apiKey.trim(),
         chat_model: chatModel.trim(),
         embedding_model: embeddingModel.trim(),
@@ -1235,15 +1269,51 @@ function ApiSettingsPanel({
         writer_ai_quality_check: aiQualityCheck,
         clear_api_key: clearKey
       });
-      setSettings(result.settings);
-      setApiKey("");
-      setClearKey(false);
+      applySettings(result.settings);
       onSaved(result.status);
       setMessage("API 配置已保存。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const importOpenWritePreferences = async () => {
+    setImportingPreferences(true);
+    setMessage("");
+    try {
+      const parsed: unknown = JSON.parse(openWritePreferences);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+        throw new Error("偏好设置必须是 JSON 对象。");
+      }
+      const preferences = { ...(parsed as Record<string, unknown>) };
+      const nested = preferences.preferences;
+      const topLevelHasApiKey = Object.prototype.hasOwnProperty.call(preferences, "flutter.api_key");
+      const nestedHasApiKey = nested && !Array.isArray(nested) && typeof nested === "object"
+        ? Object.prototype.hasOwnProperty.call(nested, "flutter.api_key")
+        : false;
+      const apiKeyWasOmitted = !importApiKey && (topLevelHasApiKey || nestedHasApiKey);
+      if (!importApiKey) {
+        delete preferences["flutter.api_key"];
+        if (nested && !Array.isArray(nested) && typeof nested === "object") {
+          const cleanedNested = { ...(nested as Record<string, unknown>) };
+          delete cleanedNested["flutter.api_key"];
+          preferences.preferences = cleanedNested;
+        }
+      }
+      const result = await api.importOpenWriteSettings(preferences, importApiKey);
+      setSettings(result.settings);
+      onSaved(result.status);
+      await loadSettings();
+      setOpenWritePreferences("");
+      setImportApiKey(false);
+      const apiKeySkipped = apiKeyWasOmitted || result.sensitive_skipped.includes("flutter.api_key");
+      setMessage(`已导入 ${result.imported_keys.length} 项设置${apiKeySkipped ? "，API Key 未导入" : ""}。`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setImportingPreferences(false);
     }
   };
 
@@ -1450,7 +1520,13 @@ function ApiSettingsPanel({
                 <FormInput label="请求超时（秒）" value={requestTimeout} onChange={setRequestTimeout} />
                 <FormInput label="单轮最大输出 Token" value={maxOutputTokens} onChange={setMaxOutputTokens} />
                 <FormInput label="API 并发请求数" value={maxConcurrency} onChange={setMaxConcurrency} />
+                <FormInput label="温度（0-2）" value={temperature} onChange={setTemperature} />
+                <FormInput label="模型上下文窗口（Token）" value={contextLimit} onChange={setContextLimit} />
+                <FormInput label="预留输出 Token" value={reservedOutputTokens} onChange={setReservedOutputTokens} />
+                <FormArea label="全局系统提示词" value={systemPrompt} onChange={setSystemPrompt} />
                 <div className="toggleRows settingsToggles">
+                  <label><input type="checkbox" checked={autoClearContext} onChange={(event) => setAutoClearContext(event.target.checked)} />上下文不足时自动压缩</label>
+                  <label><input type="checkbox" checked={useAnthropicFormat} onChange={(event) => setUseAnthropicFormat(event.target.checked)} />使用 Anthropic Messages 协议</label>
                   <label><input type="checkbox" checked={aiFinalReport} onChange={(event) => setAiFinalReport(event.target.checked)} />全书末级报告使用 AI</label>
                   <label><input type="checkbox" checked={aiQualityCheck} onChange={(event) => setAiQualityCheck(event.target.checked)} />章节质检使用 AI</label>
                 </div>
@@ -1490,6 +1566,19 @@ function ApiSettingsPanel({
                   <span>最近备份</span><strong>{backups[0] ? `${backups[0].filename} · ${formatBytes(backups[0].size_bytes)}` : "暂无"}</strong>
                 </div>
                 <button className="secondary" type="button" onClick={createBackup} disabled={saving}><Download size={16} /> 立即备份</button>
+              </div>
+            },
+            {
+              value: "migration",
+              label: "OpenWrite 迁移",
+              content: <div className="settingsForm settingsGroup">
+                <FormArea label="OpenWrite 偏好 JSON" value={openWritePreferences} onChange={setOpenWritePreferences} />
+                <div className="toggleRows settingsToggles">
+                  <label><input type="checkbox" checked={importApiKey} onChange={(event) => setImportApiKey(event.target.checked)} />同时导入 API Key</label>
+                </div>
+                <button className="secondary" type="button" onClick={importOpenWritePreferences} disabled={importingPreferences || !openWritePreferences.trim()}>
+                  {importingPreferences ? "正在导入" : "导入兼容设置"}
+                </button>
               </div>
             }
           ]}

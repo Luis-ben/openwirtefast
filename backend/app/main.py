@@ -17,7 +17,8 @@ from .backups import create_database_backup, list_database_backups
 from .book_reports import export_book_report_markdown
 from .book_parser import chapter_stats, read_book_file, split_chapters
 from .character_tasks import character_task_board
-from .config import get_settings, llm_settings_payload, update_llm_settings
+from .config import WriterContextConfigError, get_settings, llm_settings_payload, update_llm_settings
+from .context_compiler import ContextBudgetExceeded
 from .database import get_session, init_db, session_scope
 from .graph import book_graph, project_graph, ranked_book_characters, ranked_book_relations
 from .graph_summary import summarize_factions
@@ -33,6 +34,7 @@ from .jobs import (
 from .llm import LLMClient, provider_metrics_snapshot
 from .maintenance import maintenance_status, run_trend_refresh, start_maintenance_workers, stop_maintenance_workers
 from .market import project_market_reference
+from .openwrite_compat import extract_openwrite_settings
 from .models import (
     AnalysisRun,
     Chapter,
@@ -72,6 +74,7 @@ from .schemas import (
     GenerateDraftRequest,
     JobRead,
     LlmSettingsUpdate,
+    OpenWriteSettingsImport,
     MaterialPolishRequest,
     NovelMarathonRequest,
     ProjectMaterialPlanRequest,
@@ -188,25 +191,60 @@ def get_llm_settings() -> dict:
 
 @app.put("/api/llm/settings")
 def save_llm_settings(payload: LlmSettingsUpdate) -> dict:
-    return update_llm_settings(
-        openai_base_url=payload.openai_base_url,
-        openai_api_key=payload.openai_api_key,
-        wire_api=payload.wire_api,
-        auth_mode=payload.auth_mode,
-        chat_model=payload.chat_model,
-        llm_request_timeout_seconds=payload.llm_request_timeout_seconds,
-        llm_max_output_tokens=payload.llm_max_output_tokens,
-        llm_max_concurrency=payload.llm_max_concurrency,
-        llm_reasoning_effort=payload.llm_reasoning_effort,
-        llm_json_mode=payload.llm_json_mode,
-        embedding_model=payload.embedding_model,
-        embedding_backend=payload.embedding_backend,
-        embedding_model_path=payload.embedding_model_path,
-        allow_fake_llm=payload.allow_fake_llm,
-        book_analysis_ai_final_report=payload.book_analysis_ai_final_report,
-        writer_ai_quality_check=payload.writer_ai_quality_check,
-        clear_api_key=payload.clear_api_key,
+    try:
+        return update_llm_settings(
+            openai_base_url=payload.openai_base_url,
+            openai_api_key=payload.openai_api_key,
+            wire_api=payload.wire_api,
+            auth_mode=payload.auth_mode,
+            chat_model=payload.chat_model,
+            llm_request_timeout_seconds=payload.llm_request_timeout_seconds,
+            llm_max_output_tokens=payload.llm_max_output_tokens,
+            llm_max_concurrency=payload.llm_max_concurrency,
+            llm_reasoning_effort=payload.llm_reasoning_effort,
+            llm_json_mode=payload.llm_json_mode,
+            llm_temperature=payload.llm_temperature,
+            model_context_limit=payload.model_context_limit,
+            reserved_output_tokens=payload.reserved_output_tokens,
+            auto_clear_context=payload.auto_clear_context,
+            use_anthropic_format=payload.use_anthropic_format,
+            system_prompt=payload.system_prompt,
+            embedding_model=payload.embedding_model,
+            embedding_backend=payload.embedding_backend,
+            embedding_model_path=payload.embedding_model_path,
+            allow_fake_llm=payload.allow_fake_llm,
+            book_analysis_ai_final_report=payload.book_analysis_ai_final_report,
+            writer_ai_quality_check=payload.writer_ai_quality_check,
+            clear_api_key=payload.clear_api_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/compat/openwrite/settings")
+def import_openwrite_settings(payload: OpenWriteSettingsImport) -> dict:
+    updates, report = extract_openwrite_settings(
+        payload.preferences,
+        include_api_key=payload.include_api_key,
     )
+    if not updates:
+        if report["invalid_keys"]:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "The preference object contains invalid supported settings.",
+                    **report,
+                },
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="No supported writing settings were found in the preference object.",
+        )
+    try:
+        result = update_llm_settings(**updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {**result, **report}
 
 
 @app.post("/api/llm/test")
@@ -940,7 +978,10 @@ async def create_chapter_plan(
     payload: GenerateChapterPlanRequest,
     session: Session = Depends(get_session),
 ) -> ChapterPlanRead:
-    plan = await generate_chapter_plan(session, project_id, payload.chapter_no, payload.user_direction)
+    try:
+        plan = await generate_chapter_plan(session, project_id, payload.chapter_no, payload.user_direction)
+    except (ContextBudgetExceeded, WriterContextConfigError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return to_plan_read(plan)
 
 
@@ -972,7 +1013,10 @@ async def create_draft(
     payload: GenerateDraftRequest,
     session: Session = Depends(get_session),
 ) -> DraftRead:
-    draft = await generate_draft(session, project_id, payload.chapter_no, payload.rewrite, payload.user_direction)
+    try:
+        draft = await generate_draft(session, project_id, payload.chapter_no, payload.rewrite, payload.user_direction)
+    except (ContextBudgetExceeded, WriterContextConfigError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return to_draft_read(draft)
 
 
@@ -996,7 +1040,10 @@ async def continue_project(
     payload: ContinueWritingRequest,
     session: Session = Depends(get_session),
 ) -> List[DraftRead]:
-    drafts = await continue_writing(session, project_id, payload.start_chapter, payload.count, payload.user_direction)
+    try:
+        drafts = await continue_writing(session, project_id, payload.start_chapter, payload.count, payload.user_direction)
+    except (ContextBudgetExceeded, WriterContextConfigError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return [to_draft_read(draft) for draft in drafts]
 
 
@@ -1162,6 +1209,8 @@ async def get_chapter_context(
 ) -> dict:
     try:
         return await chapter_context_package(session, project_id, chapter_no, user_direction)
+    except (ContextBudgetExceeded, WriterContextConfigError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except ValueError:
         raise HTTPException(status_code=404, detail="Project not found.")
 

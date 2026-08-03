@@ -161,6 +161,12 @@ class LlmSettingsUpdate(BaseModel):
     llm_max_concurrency: int = Field(default=1, ge=1, le=16)
     llm_reasoning_effort: str = ""
     llm_json_mode: str = "auto"
+    llm_temperature: float = Field(default=0.7, ge=0, le=2)
+    model_context_limit: int = Field(default=200000, ge=4096, le=2_000_000)
+    reserved_output_tokens: int = Field(default=16000, ge=256, le=128_000)
+    auto_clear_context: bool = True
+    use_anthropic_format: bool = False
+    system_prompt: str = Field(default="", max_length=8000)
     embedding_model: str = ""
     embedding_backend: str = "auto"
     embedding_model_path: str = "BAAI/bge-m3"
@@ -168,6 +174,11 @@ class LlmSettingsUpdate(BaseModel):
     book_analysis_ai_final_report: bool = True
     writer_ai_quality_check: bool = True
     clear_api_key: bool = False
+
+
+class OpenWriteSettingsImport(BaseModel):
+    preferences: Dict[str, Any] = Field(default_factory=dict)
+    include_api_key: bool = False
 
 
 class ProjectCreate(BaseModel):

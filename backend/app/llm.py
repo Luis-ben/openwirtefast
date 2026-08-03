@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -206,6 +207,22 @@ class LLMClient:
         return value if value in {"auto", "native", "prompt"} else "auto"
 
     @property
+    def use_anthropic_format(self) -> bool:
+        return bool(self.settings.use_anthropic_format)
+
+    def _effective_temperature(self, requested: Optional[float]) -> float:
+        value = self.settings.llm_temperature if requested is None else requested
+        try:
+            temperature = float(value)
+            return max(0.0, min(2.0, temperature)) if math.isfinite(temperature) else 0.7
+        except (TypeError, ValueError):
+            return 0.7
+
+    def _with_configured_system_prompt(self, system: str) -> str:
+        custom = (self.settings.system_prompt or "").strip()
+        return f"{custom}\n\n{system}" if custom else system
+
+    @property
     def embedding_backend(self) -> str:
         requested = (self.settings.embedding_backend or "auto").strip().lower()
         if requested in {"openai", "api"} and self.available:
@@ -228,7 +245,7 @@ class LLMClient:
         system: str,
         user: str,
         fallback: Dict[str, Any],
-        temperature: float = 0.3,
+        temperature: Optional[float] = None,
         max_output_tokens: Optional[int] = None,
         stream: bool = False,
     ) -> Dict[str, Any]:
@@ -261,7 +278,7 @@ class LLMClient:
         user: str,
         schema: type,
         fallback: Dict[str, Any],
-        temperature: float = 0.3,
+        temperature: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Get a JSON response validated against a Pydantic ``schema``.
 
@@ -288,9 +305,9 @@ class LLMClient:
         system: str,
         user: str,
         schema: type,
-        temperature: float,
+        temperature: Optional[float],
     ) -> Optional[Dict[str, Any]]:
-        if self.wire_api != "chat_completions" or self.json_mode == "prompt":
+        if self.use_anthropic_format or self.wire_api != "chat_completions" or self.json_mode == "prompt":
             return None
         try:
             import instructor  # type: ignore
@@ -307,10 +324,10 @@ class LLMClient:
             result = await client.chat.completions.create(
                 model=self.model_name,
                 response_model=schema,
-                temperature=temperature,
+                temperature=self._effective_temperature(temperature),
                 max_retries=2,
                 messages=[
-                    {"role": "system", "content": system},
+                    {"role": "system", "content": self._with_configured_system_prompt(system)},
                     {"role": "user", "content": user},
                 ],
             )
@@ -332,7 +349,7 @@ class LLMClient:
         self,
         system: str,
         user: str,
-        temperature: float = 0.5,
+        temperature: Optional[float] = None,
         response_format: Optional[str] = None,
         max_output_tokens: Optional[int] = None,
         stream: bool = False,
@@ -342,8 +359,20 @@ class LLMClient:
                 return self._fake_response(user, response_format=response_format)
             raise RuntimeError("OPENAI_API_KEY is not configured.")
 
+        effective_temperature = self._effective_temperature(temperature)
+        system = self._with_configured_system_prompt(system)
+        if response_format == "json_object" and self.use_anthropic_format:
+            system = f"{system}\n\nReturn only a valid JSON object. Do not use Markdown code fences."
+        if self.use_anthropic_format:
+            return await self._post_anthropic(
+                system,
+                user,
+                effective_temperature,
+                max_output_tokens,
+                stream=stream,
+            )
         if self.wire_api == "responses":
-            return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
+            return await self._post_responses(system, user, effective_temperature, response_format, max_output_tokens)
 
         payload: Dict[str, Any] = {
             "model": self.model_name,
@@ -351,7 +380,7 @@ class LLMClient:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "temperature": temperature,
+            "temperature": effective_temperature,
         }
         reasoning_effort = (self.settings.llm_reasoning_effort or "").strip().lower()
         if reasoning_effort in {"minimal", "low", "medium", "high"}:
@@ -370,9 +399,9 @@ class LLMClient:
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in {400, 404, 405, 415, 422, 424, 501}:
                     raise
-                return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
+                return await self._post_responses(system, user, effective_temperature, response_format, max_output_tokens)
             except RuntimeError:
-                return await self._post_responses(system, user, temperature, response_format, max_output_tokens)
+                return await self._post_responses(system, user, effective_temperature, response_format, max_output_tokens)
         return await self._post_chat(payload)
 
     def status(self) -> Dict[str, Any]:
@@ -388,6 +417,11 @@ class LLMClient:
             "llm_max_output_tokens": self.settings.llm_max_output_tokens,
             "llm_max_concurrency": self.settings.llm_max_concurrency,
             "llm_reasoning_effort": self.settings.llm_reasoning_effort,
+            "llm_temperature": self.settings.llm_temperature,
+            "model_context_limit": self.settings.model_context_limit,
+            "reserved_output_tokens": self.settings.reserved_output_tokens,
+            "auto_clear_context": self.settings.auto_clear_context,
+            "use_anthropic_format": self.use_anthropic_format,
             "embedding_model": self.settings.embedding_model,
             "allow_fake_llm": self.settings.allow_fake_llm,
             "embedding_backend": self.embedding_backend,
@@ -541,16 +575,74 @@ class LLMClient:
             raise RuntimeError("Compatible Responses endpoint returned no usable output text.") from last_parse_error
         raise RuntimeError("No compatible Responses API endpoint was found.")
 
+    @retry(
+        wait=wait_exponential(min=1, max=8),
+        stop=stop_after_attempt(3),
+        retry=retry_if_exception(is_retryable_llm_error),
+        reraise=True,
+    )
+    @_limit_provider_requests
+    async def _post_anthropic(
+        self,
+        system: str,
+        user: str,
+        temperature: float,
+        max_output_tokens: Optional[int] = None,
+        stream: bool = False,
+    ) -> str:
+        headers = self._anthropic_headers()
+        payload: Dict[str, Any] = {
+            "model": self.model_name,
+            "system": system,
+            "messages": [{"role": "user", "content": user}],
+            "temperature": temperature,
+            "max_tokens": self._output_limit(max_output_tokens),
+        }
+        if stream:
+            payload["stream"] = True
+        last_response: Optional[httpx.Response] = None
+        last_parse_error: Optional[Exception] = None
+        timeout = max(30, int(self.settings.llm_request_timeout_seconds or 240))
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            event_hooks={"request": [_provider_request_hook], "response": [_provider_response_hook]},
+        ) as client:
+            for endpoint in self._anthropic_endpoint_candidates():
+                candidate = dict(payload)
+                response = await client.post(endpoint, headers=headers, json=candidate)
+                if response.status_code in {400, 422} and "stream" in candidate:
+                    candidate.pop("stream", None)
+                    response = await client.post(endpoint, headers=headers, json=candidate)
+                last_response = response
+                if response.status_code in ENDPOINT_FALLBACK_STATUSES:
+                    continue
+                response.raise_for_status()
+                try:
+                    if candidate.get("stream") and (
+                        "text/event-stream" in response.headers.get("content-type", "").lower()
+                        or response.text.lstrip().startswith("data:")
+                    ):
+                        return self._anthropic_stream_text(response.text)
+                    data = response.json()
+                    _record_provider_usage(data)
+                    return self._anthropic_text(data)
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    last_parse_error = exc
+        if last_response is not None and last_response.is_error:
+            last_response.raise_for_status()
+        if last_parse_error is not None:
+            raise RuntimeError("Anthropic endpoint returned no usable message text.") from last_parse_error
+        raise RuntimeError("No compatible Anthropic messages endpoint was found.")
+
     def _output_limit(self, requested: Optional[int]) -> int:
         configured = max(0, int(self.settings.llm_max_output_tokens or 0))
-        if requested is None:
-            return configured
-        requested = max(0, int(requested))
-        if not configured:
-            return requested
-        if not requested:
-            return configured
-        return min(configured, requested)
+        reserved = max(0, int(self.settings.reserved_output_tokens or 0))
+        limits = [limit for limit in (configured, reserved) if limit]
+        if requested is not None:
+            requested = max(0, int(requested))
+            if requested:
+                limits.append(requested)
+        return min(limits) if limits else 0
 
     def _endpoint_candidates(self, endpoint: str) -> List[str]:
         base = self.settings.openai_base_url.rstrip("/")
@@ -565,6 +657,28 @@ class LLMClient:
             candidates.append(f"{base}/v1/{normalized_endpoint}")
         return list(dict.fromkeys(candidates))
 
+    def _anthropic_endpoint_candidates(self) -> List[str]:
+        base = self.settings.openai_base_url.rstrip("/")
+        if base.lower().endswith(("/anthropic/messages", "/v1/messages")):
+            return [base]
+        for suffix in ("/v1/messages", "/messages"):
+            if base.lower().endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        candidates = [f"{base}/anthropic/messages", f"{base}/messages"]
+        if not base.lower().endswith("/v1"):
+            candidates.append(f"{base}/v1/messages")
+        return list(dict.fromkeys(candidates))
+
+    def _anthropic_headers(self) -> Dict[str, str]:
+        headers = self._auth_headers()
+        mode = (self.settings.auth_mode or "bearer").strip().lower().replace("-", "_")
+        # Native Anthropic requires x-api-key; retain the selected relay header as well.
+        if mode != "none" and self.settings.openai_api_key and "x-api-key" not in headers:
+            headers["x-api-key"] = self.settings.openai_api_key
+        headers["anthropic-version"] = "2023-06-01"
+        return headers
+
     def _auth_headers(self) -> Dict[str, str]:
         mode = (self.settings.auth_mode or "bearer").strip().lower().replace("-", "_")
         headers: Dict[str, str] = {"Content-Type": "application/json"}
@@ -575,6 +689,54 @@ class LLMClient:
         if mode in {"x_api_key", "both"} and self.settings.openai_api_key:
             headers["x-api-key"] = self.settings.openai_api_key
         return headers
+
+    @staticmethod
+    def _anthropic_text(data: Dict[str, Any]) -> str:
+        content = data.get("content") or []
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(item.get("text") or "")
+                for item in content
+                if isinstance(item, dict) and item.get("type") in {"text", "output_text"}
+            ]
+            text = "\n".join(part for part in parts if part)
+            if text:
+                return text
+        raise RuntimeError("Anthropic API returned no text content.")
+
+    @staticmethod
+    def _anthropic_stream_text(body: str) -> str:
+        parts: List[str] = []
+        usage: Dict[str, Any] = {}
+        for line in str(body or "").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            raw = stripped[5:].strip()
+            if not raw or raw == "[DONE]":
+                continue
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if isinstance(data.get("usage"), dict):
+                usage.update(data["usage"])
+            if data.get("type") != "content_block_delta":
+                continue
+            delta = data.get("delta") or {}
+            text = delta.get("text") if isinstance(delta, dict) else None
+            if isinstance(text, str):
+                parts.append(text)
+        text = "".join(parts).strip()
+        if text:
+            if usage:
+                _record_provider_usage({"usage": usage})
+            return text
+        raise RuntimeError("Streaming Anthropic endpoint returned no usable message text.")
 
     @staticmethod
     def _chat_completion_text(data: Dict[str, Any]) -> str:

@@ -1,8 +1,22 @@
 from functools import lru_cache
+import json
+import math
 from pathlib import Path
+import re
 from typing import Dict, Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+WRITER_PROMPT_OVERHEAD_TOKENS = 1200
+MIN_WRITER_CONTEXT_TOKENS = 1024
+MIN_RESERVED_OUTPUT_TOKENS = 256
+MAX_RESERVED_OUTPUT_TOKENS = 128_000
+MAX_SYSTEM_PROMPT_CHARS = 8000
+
+
+class WriterContextConfigError(ValueError):
+    """Raised when persisted context settings cannot support a writing request."""
 
 
 class Settings(BaseSettings):
@@ -42,13 +56,23 @@ class Settings(BaseSettings):
     llm_max_concurrency: int = 1
     llm_reasoning_effort: str = ""
     llm_json_mode: str = "auto"
+    llm_temperature: float = 0.7
+    model_context_limit: int = 200000
+    reserved_output_tokens: int = 16000
+    auto_clear_context: bool = True
+    use_anthropic_format: bool = False
+    system_prompt: str = ""
     data_dir: Path = Path("./data")
     database_url: str = "sqlite:///./data/writefast.sqlite3"
     allow_fake_llm: bool = True
     max_upload_mb: int = 50
     qidian_newsign_url: str = "https://www.qidian.com/rank/newsign/"
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        protected_namespaces=("settings_",),
+    )
 
     @property
     def uploads_dir(self) -> Path:
@@ -88,6 +112,12 @@ LLM_ENV_KEYS = {
     "llm_max_concurrency": "LLM_MAX_CONCURRENCY",
     "llm_reasoning_effort": "LLM_REASONING_EFFORT",
     "llm_json_mode": "LLM_JSON_MODE",
+    "llm_temperature": "LLM_TEMPERATURE",
+    "model_context_limit": "MODEL_CONTEXT_LIMIT",
+    "reserved_output_tokens": "RESERVED_OUTPUT_TOKENS",
+    "auto_clear_context": "AUTO_CLEAR_CONTEXT",
+    "use_anthropic_format": "USE_ANTHROPIC_FORMAT",
+    "system_prompt": "SYSTEM_PROMPT",
     "embedding_model": "EMBEDDING_MODEL",
     "embedding_backend": "EMBEDDING_BACKEND",
     "embedding_model_path": "EMBEDDING_MODEL_PATH",
@@ -117,6 +147,12 @@ def llm_settings_payload() -> Dict[str, object]:
         "llm_max_concurrency": settings.llm_max_concurrency,
         "llm_reasoning_effort": settings.llm_reasoning_effort,
         "llm_json_mode": settings.llm_json_mode,
+        "llm_temperature": settings.llm_temperature,
+        "model_context_limit": settings.model_context_limit,
+        "reserved_output_tokens": settings.reserved_output_tokens,
+        "auto_clear_context": settings.auto_clear_context,
+        "use_anthropic_format": settings.use_anthropic_format,
+        "system_prompt": settings.system_prompt,
         "embedding_model": settings.embedding_model,
         "embedding_backend": settings.embedding_backend,
         "embedding_model_path": settings.embedding_model_path,
@@ -126,6 +162,58 @@ def llm_settings_payload() -> Dict[str, object]:
         "has_api_key": bool(settings.openai_api_key),
         "api_key_preview": mask_secret(settings.openai_api_key),
     }
+
+
+def _estimate_prompt_tokens(value: str) -> int:
+    """Use the same conservative text heuristic as context compilation."""
+    text = value or ""
+    chinese = len(re.findall(r"[\u4e00-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z0-9_]+", text))
+    punctuation = len(re.findall(r"[^\w\s\u4e00-\u9fff]", text))
+    heuristic = int(chinese * 0.8 + latin * 1.25 + punctuation * 0.25)
+    # A long unbroken identifier can be many model tokens despite being one regex word.
+    return max(0, heuristic, math.ceil(len(text) / 3))
+
+
+def _normalize_system_prompt(value: str) -> str:
+    normalized = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(normalized) > MAX_SYSTEM_PROMPT_CHARS:
+        raise ValueError(f"System prompt must not exceed {MAX_SYSTEM_PROMPT_CHARS} characters.")
+    return normalized
+
+
+def _normalized_context_limit(value: int) -> int:
+    return max(4096, min(2_000_000, int(value)))
+
+
+def _normalized_reserved_output_tokens(
+    value: int,
+    *,
+    model_context_limit: int,
+    system_prompt: str,
+) -> int:
+    prompt_tokens = _estimate_prompt_tokens(system_prompt)
+    maximum = model_context_limit - WRITER_PROMPT_OVERHEAD_TOKENS - MIN_WRITER_CONTEXT_TOKENS - prompt_tokens
+    if maximum < MIN_RESERVED_OUTPUT_TOKENS:
+        raise ValueError(
+            "The context window and global system prompt leave too little room for writing context and output."
+        )
+    return max(MIN_RESERVED_OUTPUT_TOKENS, min(MAX_RESERVED_OUTPUT_TOKENS, maximum, int(value)))
+
+
+def writer_context_token_budget(*, scale: float = 1.0, settings: Optional[Settings] = None) -> int:
+    """Return the prompt input budget after reserving room for output and prompt overhead."""
+    active = settings or get_settings()
+    model_limit = max(MIN_WRITER_CONTEXT_TOKENS, int(active.model_context_limit or 0))
+    prompt_tokens = _estimate_prompt_tokens(active.system_prompt or "")
+    reserve = min(max(0, int(active.reserved_output_tokens or 0)), model_limit)
+    available_input = model_limit - reserve - WRITER_PROMPT_OVERHEAD_TOKENS - prompt_tokens
+    if available_input < MIN_WRITER_CONTEXT_TOKENS:
+        raise WriterContextConfigError(
+            "Configured context window, output reservation, and global system prompt leave too little room for writing context."
+        )
+    preferred = max(MIN_WRITER_CONTEXT_TOKENS, int(max(0.1, scale) * int(active.writer_context_token_budget or 0)))
+    return min(preferred, available_input)
 
 
 def update_llm_settings(
@@ -139,6 +227,12 @@ def update_llm_settings(
     llm_max_concurrency: Optional[int] = None,
     llm_reasoning_effort: Optional[str] = None,
     llm_json_mode: Optional[str] = None,
+    llm_temperature: Optional[float] = None,
+    model_context_limit: Optional[int] = None,
+    reserved_output_tokens: Optional[int] = None,
+    auto_clear_context: Optional[bool] = None,
+    use_anthropic_format: Optional[bool] = None,
+    system_prompt: Optional[str] = None,
     embedding_model: Optional[str] = None,
     embedding_backend: Optional[str] = None,
     embedding_model_path: Optional[str] = None,
@@ -149,6 +243,18 @@ def update_llm_settings(
     env_path: Path = Path(".env"),
 ) -> Dict[str, object]:
     values = _read_env_values(env_path)
+    current = get_settings()
+    effective_context_limit = _normalized_context_limit(
+        model_context_limit if model_context_limit is not None else current.model_context_limit
+    )
+    effective_system_prompt = _normalize_system_prompt(
+        system_prompt if system_prompt is not None else current.system_prompt
+    )
+    effective_reserved_output_tokens = _normalized_reserved_output_tokens(
+        reserved_output_tokens if reserved_output_tokens is not None else current.reserved_output_tokens,
+        model_context_limit=effective_context_limit,
+        system_prompt=effective_system_prompt,
+    )
     if openai_base_url is not None:
         values[LLM_ENV_KEYS["openai_base_url"]] = openai_base_url.strip()
     if wire_api is not None:
@@ -171,6 +277,21 @@ def update_llm_settings(
     if llm_json_mode is not None:
         normalized_json_mode = llm_json_mode.strip().lower()
         values[LLM_ENV_KEYS["llm_json_mode"]] = normalized_json_mode if normalized_json_mode in {"auto", "native", "prompt"} else "auto"
+    if llm_temperature is not None:
+        temperature = float(llm_temperature)
+        if not math.isfinite(temperature):
+            raise ValueError("Temperature must be a finite number.")
+        values[LLM_ENV_KEYS["llm_temperature"]] = str(max(0.0, min(2.0, temperature)))
+    if model_context_limit is not None:
+        values[LLM_ENV_KEYS["model_context_limit"]] = str(effective_context_limit)
+    if reserved_output_tokens is not None or model_context_limit is not None or system_prompt is not None:
+        values[LLM_ENV_KEYS["reserved_output_tokens"]] = str(effective_reserved_output_tokens)
+    if auto_clear_context is not None:
+        values[LLM_ENV_KEYS["auto_clear_context"]] = "true" if auto_clear_context else "false"
+    if use_anthropic_format is not None:
+        values[LLM_ENV_KEYS["use_anthropic_format"]] = "true" if use_anthropic_format else "false"
+    if system_prompt is not None:
+        values[LLM_ENV_KEYS["system_prompt"]] = json.dumps(effective_system_prompt, ensure_ascii=False)
     if embedding_model is not None:
         values[LLM_ENV_KEYS["embedding_model"]] = embedding_model.strip()
     if embedding_backend is not None:
@@ -206,6 +327,12 @@ def update_llm_settings(
             "llm_max_concurrency": settings.llm_max_concurrency,
             "llm_reasoning_effort": settings.llm_reasoning_effort,
             "llm_json_mode": settings.llm_json_mode,
+            "llm_temperature": settings.llm_temperature,
+            "model_context_limit": settings.model_context_limit,
+            "reserved_output_tokens": settings.reserved_output_tokens,
+            "auto_clear_context": settings.auto_clear_context,
+            "use_anthropic_format": settings.use_anthropic_format,
+            "system_prompt": settings.system_prompt,
             "embedding_model": settings.embedding_model,
             "embedding_backend": settings.embedding_backend,
             "embedding_model_path": settings.embedding_model_path,
@@ -255,6 +382,12 @@ def _write_env_values(path: Path, values: Dict[str, str]) -> None:
         "LLM_MAX_CONCURRENCY",
         "LLM_REASONING_EFFORT",
         "LLM_JSON_MODE",
+        "LLM_TEMPERATURE",
+        "MODEL_CONTEXT_LIMIT",
+        "RESERVED_OUTPUT_TOKENS",
+        "AUTO_CLEAR_CONTEXT",
+        "USE_ANTHROPIC_FORMAT",
+        "SYSTEM_PROMPT",
         "EMBEDDING_MODEL",
         "EMBEDDING_BACKEND",
         "EMBEDDING_MODEL_PATH",

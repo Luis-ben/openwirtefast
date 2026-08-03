@@ -1,4 +1,4 @@
-import type { AnalysisRun, Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchResult, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendItem, TrendOverview, TrendSnapshot } from "./types";
+import type { AnalysisRun, Book, BookSearchResult, CharacterTaskBoard, ChapterContext, ChapterPlan, DatabaseBackup, Draft, GraphFactions, IntegrationStatus, Job, LlmSettings, LlmSettingsUpdate, LlmStatus, LogicGraph, MarketReference, MaterialPolishResult, NovelMarathonPayload, NovelPreset, OpenWriteSettingsImportResult, PlotArc, Project, ProjectBoard, ProjectChapterDetail, ProjectDetail, ProjectMemory, ProjectSearchResult, QualityDebt, QualityReport, SceneCard, StyleProfile, SystemMetrics, TrendItem, TrendOverview, TrendSnapshot } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -32,6 +32,12 @@ export const api = {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
+    }),
+  importOpenWriteSettings: (preferences: Record<string, unknown>, includeApiKey = false) =>
+    request<OpenWriteSettingsImportResult>("/api/compat/openwrite/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preferences, include_api_key: includeApiKey })
     }),
   presets: () => request<NovelPreset[]>("/api/presets"),
   preset: (id: string) => request<NovelPreset>(`/api/presets/${id}`),

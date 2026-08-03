@@ -12,13 +12,49 @@ class ContextSection:
     required: bool = False
 
 
+class ContextBudgetExceeded(ValueError):
+    """Raised when lossless context exceeds the configured input budget."""
+
+
 def compile_context(
     sections: Iterable[ContextSection],
     token_budget: int = 18000,
+    auto_compress: bool = True,
 ) -> Dict[str, Any]:
     """Compile prompt context by priority and expose every truncation decision."""
     budget_chars = max(1200, int(token_budget * 1.2))
     ordered = sorted(sections, key=lambda item: (item.required, item.priority), reverse=True)
+
+    if not auto_compress:
+        normalized = [(section, _normalize(section.content)) for section in ordered]
+        normalized = [(section, content) for section, content in normalized if content]
+        required_chars = sum(len(section.name) + len(content) + 5 for section, content in normalized)
+        if required_chars > budget_chars:
+            raise ContextBudgetExceeded(
+                f"Context needs about {required_chars} characters but the configured budget is {budget_chars}."
+            )
+        output = [f"【{section.name}】\n{content}" for section, content in normalized]
+        manifest = [
+            {
+                "name": section.name,
+                "included": True,
+                "original_chars": len(content),
+                "included_chars": len(content),
+                "truncated": False,
+                "priority": section.priority,
+            }
+            for section, content in normalized
+        ]
+        compiled = "\n\n".join(output)
+        return {
+            "text": compiled,
+            "manifest": manifest,
+            "characters": len(compiled),
+            "estimated_tokens": estimate_tokens(compiled),
+            "token_budget": token_budget,
+            "truncated": False,
+        }
+
     output: List[str] = []
     manifest: List[Dict[str, Any]] = []
     used = 0
