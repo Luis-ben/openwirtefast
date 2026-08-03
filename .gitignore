@@ -15,7 +15,5 @@ build/
 Thumbs.db
 .DS_Store
 
-# Project specific
-*.so
-*.dll
-*.exe
+# Project specific (keep target binaries)
+# *.so *.dll *.exe
